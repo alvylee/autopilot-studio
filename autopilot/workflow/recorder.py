@@ -213,22 +213,16 @@ class SmartActionRecorder:
             return None
 
         label_txt = best_item.text.strip()
-        # Generous search ROI around the learned button so small shifts still match fast
-        search_roi = Rect.from_bounds(
-            max(0, best_item.rect.x - 160),
-            max(0, best_item.rect.y - 95),
-            min(w, best_item.rect.x2 + 160),
-            min(h, best_item.rect.y2 + 95),
-        )
+        # Full-screen OCR search (roi=None) so shifted popups or dialogs always match
         step = create_default_step(
             "ocr_find_click",
             name=f"第{idx}步 · 找字点击【{label_txt}】",
             query=label_txt,
             match_mode="contains",
             case_sensitive=False,
-            min_confidence=0.5,
-            roi=search_roi.to_list(),
-            timeout_sec=8.0,
+            min_confidence=0.45,
+            roi=None,
+            timeout_sec=5.0,
             poll_interval_sec=0.4,
             jitter=4,
             on_fail="continue",
@@ -251,12 +245,12 @@ class SmartActionRecorder:
         now: float,
     ) -> Optional[RecordedAction]:
         h, w = frame_bgr.shape[:2]
-        half = 34  # 68x68 icon patch centered on click
+        half = 22  # Tight 44x44 inner icon patch avoids capturing moving 3D background around circular buttons
         x1 = max(0, x - half)
         y1 = max(0, y - half)
         x2 = min(w, x + half)
         y2 = min(h, y + half)
-        if (x2 - x1) < 24 or (y2 - y1) < 24:
+        if (x2 - x1) < 20 or (y2 - y1) < 20:
             return None
 
         patch = frame_bgr[y1:y2, x1:x2].copy()
@@ -268,22 +262,17 @@ class SmartActionRecorder:
         rel_path = Path("assets") / "templates" / f"rec_{self.session_id}_{idx:02d}.png"
         save_image_unicode(self.base_dir / rel_path, patch)
 
-        search_roi = Rect.from_bounds(
-            max(0, x1 - 120),
-            max(0, y1 - 100),
-            min(w, x2 + 120),
-            min(h, y2 + 100),
-        )
+        # Full-screen search (roi=None) + 0.70 threshold tolerates camera shift & button glow animations
         step = create_default_step(
             "find_image_click",
             name=f"第{idx}步 · 找图标点击 ({x},{y})",
             template_path=rel_path.as_posix(),
-            threshold=0.78,
-            timeout_sec=8.0,
+            threshold=0.70,
+            timeout_sec=5.0,
             poll_interval_sec=0.4,
-            roi=search_roi.to_list(),
+            roi=None,
             grayscale=False,
-            multi_scale=True,
+            multi_scale=False,
             jitter=4,
             on_fail="continue",
         )
