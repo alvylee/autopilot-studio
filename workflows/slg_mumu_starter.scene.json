@@ -1,0 +1,555 @@
+{
+  "kind": "scene_profile",
+  "name": "SLG MuMu 零截图教程 + 建筑升级 + 野外采集（1280x720 自适应）",
+  "description": "参考开源 4X/RoK 自动化架构与 1280x720 界面布局：内置零截图离线教程引擎（聚光灯高亮检测 + 动态引导帧差 + 中英文通用正则 OCR）、建筑前置自动跳转升级、野外采集闭环，支持跨分辨率自动缩放与验证弹窗安全暂停提醒。",
+  "version": "2.0",
+  "reference_resolution": [1280, 720],
+  "poll_interval_sec": 0.6,
+  "max_runtime_sec": 0.0,
+  "idle_timeout_sec": 25.0,
+  "idle_fallback_action": "tap_safe_corner",
+  "safe_tap_xy": [24, 24],
+  "rules": [
+    {
+      "id": "mumu_verify_pause",
+      "name": "检测到验证弹窗-暂停提醒人工接管",
+      "enabled": true,
+      "priority": 200,
+      "category": "异常/弹窗",
+      "match_logic": "any",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "验证|Verification|Verify",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.5,
+            "roi": [260, 80, 760, 520]
+          }
+        }
+      ],
+      "action_mode": "pause_and_alert",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 0,
+      "steps": [],
+      "cooldown_sec": 5.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.5
+    },
+    {
+      "id": "mumu_reconnect",
+      "name": "断线重连提示-点击重连",
+      "enabled": true,
+      "priority": 190,
+      "category": "异常/弹窗",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "重新连接|重试|Reconnect|Retry",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.5,
+            "roi": [320, 260, 640, 280]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 3.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.5
+    },
+    {
+      "id": "mumu_popup_close_x",
+      "name": "礼包/公告弹窗-点击关闭叉号",
+      "enabled": true,
+      "priority": 180,
+      "category": "异常/弹窗",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/mumu_close_x.png",
+            "threshold": 0.84,
+            "roi": [860, 30, 390, 200],
+            "grayscale": false,
+            "multi_scale": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 1.2,
+      "max_triggers": 0,
+      "delay_after_sec": 0.6
+    },
+    {
+      "id": "mumu_tut_skip",
+      "name": "新手教程-跳过剧情动画(零截图)",
+      "enabled": true,
+      "priority": 160,
+      "category": "新手教程",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "跳过|Skip",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.5,
+            "roi": [1030, 10, 240, 115]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 1.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.6
+    },
+    {
+      "id": "mumu_tut_generic_buttons",
+      "name": "新手教程-通用中英文引导按钮(零截图)",
+      "enabled": true,
+      "priority": 155,
+      "category": "新手教程",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(领取|确定|确认|继续|前往|建造|开始|完成|Claim|Confirm|Continue|Go|Build|Start)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [180, 160, 960, 500]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 1.2,
+      "max_triggers": 0,
+      "delay_after_sec": 0.8
+    },
+    {
+      "id": "mumu_tut_spotlight",
+      "name": "新手教程-聚光灯黑底高亮自动点击(零截图)",
+      "enabled": true,
+      "priority": 150,
+      "category": "新手教程",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "spotlight",
+          "negate": false,
+          "params": {
+            "dim_threshold": 82,
+            "bright_threshold": 140,
+            "min_dim_ratio": 0.50,
+            "min_area": 900,
+            "max_area_ratio": 0.30,
+            "roi": null
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 1.2,
+      "max_triggers": 0,
+      "delay_after_sec": 0.9
+    },
+    {
+      "id": "mumu_tut_motion_guide",
+      "name": "新手教程-动态引导手指/光圈帧差检测(零截图)",
+      "enabled": false,
+      "priority": 142,
+      "category": "新手教程",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "motion",
+          "negate": false,
+          "params": {
+            "interval_sec": 0.25,
+            "diff_threshold": 26,
+            "min_area": 220,
+            "max_area_ratio": 0.18,
+            "roi": [60, 70, 1160, 600]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": -18,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 1.8,
+      "max_triggers": 0,
+      "delay_after_sec": 0.9
+    },
+    {
+      "id": "mumu_upgrade_free",
+      "name": "建筑升级-点击「免费/Free」立即完成",
+      "enabled": true,
+      "priority": 120,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "免费|Free",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [350, 180, 700, 480]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 1.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.7
+    },
+    {
+      "id": "mumu_upgrade_confirm",
+      "name": "建筑升级-点击确认「升级/Upgrade」",
+      "enabled": true,
+      "priority": 115,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(升级|Upgrade)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.58,
+            "roi": [560, 470, 560, 210]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 5,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.9
+    },
+    {
+      "id": "mumu_alliance_help",
+      "name": "建筑升级-点击联盟帮助小手图标",
+      "enabled": true,
+      "priority": 110,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/mumu_alliance_help.png",
+            "threshold": 0.82,
+            "roi": [240, 140, 960, 500],
+            "grayscale": false,
+            "multi_scale": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.6
+    },
+    {
+      "id": "mumu_upgrade_prereq_go",
+      "name": "建筑升级-前置建筑不足点击「前往/Go」跳转",
+      "enabled": true,
+      "priority": 105,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(前往|Go)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.58,
+            "roi": [780, 210, 340, 340]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 2.5,
+      "max_triggers": 0,
+      "delay_after_sec": 1.0
+    },
+    {
+      "id": "mumu_build_idle_icon",
+      "name": "建筑升级-点击左侧空闲建造队列",
+      "enabled": true,
+      "priority": 100,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/mumu_build_idle.png",
+            "threshold": 0.82,
+            "roi": [0, 110, 260, 420],
+            "grayscale": false,
+            "multi_scale": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 4.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.0
+    },
+    {
+      "id": "mumu_gather_march",
+      "name": "野外采集-点击「行军/March」派兵出征",
+      "enabled": true,
+      "priority": 90,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "行军|出征|March",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [760, 520, 480, 180]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 5,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.2
+    },
+    {
+      "id": "mumu_gather_create_troop",
+      "name": "野外采集-点击「创建部队/New Troops」",
+      "enabled": true,
+      "priority": 85,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "创建部队|New Troops",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [790, 130, 470, 270]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 5,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.8
+    },
+    {
+      "id": "mumu_gather_tile_btn",
+      "name": "野外采集-资源点点击「采集/Gather」",
+      "enabled": true,
+      "priority": 80,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(采集|Gather)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.58,
+            "roi": [540, 320, 560, 340]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 5,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.9
+    },
+    {
+      "id": "mumu_gather_search_confirm",
+      "name": "野外采集-搜索面板点击「搜索/Search」",
+      "enabled": true,
+      "priority": 75,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(搜索|Search)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.58,
+            "roi": [160, 480, 960, 210]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 5,
+      "steps": [],
+      "cooldown_sec": 2.5,
+      "max_triggers": 0,
+      "delay_after_sec": 1.2
+    },
+    {
+      "id": "mumu_world_search_icon",
+      "name": "野外采集-世界地图左下角放大镜搜索(60,540附近)",
+      "enabled": true,
+      "priority": 60,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/mumu_search_icon.png",
+            "threshold": 0.82,
+            "roi": [0, 460, 180, 160],
+            "grayscale": false,
+            "multi_scale": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 8.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.9
+    },
+    {
+      "id": "mumu_city_to_world",
+      "name": "通用导航-主城左下角前往大地图(60,640附近)",
+      "enabled": true,
+      "priority": 40,
+      "category": "通用导航",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/mumu_world_btn.png",
+            "threshold": 0.82,
+            "roi": [0, 560, 180, 160],
+            "grayscale": false,
+            "multi_scale": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 10.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.5
+    }
+  ]
+}

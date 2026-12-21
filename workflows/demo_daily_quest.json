@@ -1,0 +1,151 @@
+{
+  "name": "手游日常自动签到与刷本演示",
+  "description": "综合演示多点找色、ADB 控件定位、OpenCV 找图匹配与离线 OCR 找字点击（可直接在内置演示模拟器中一键运行）",
+  "version": "1.0",
+  "steps": [
+    {
+      "id": "step_if_red_dot",
+      "type": "if_condition",
+      "name": "检测签到红点（多点找色）",
+      "enabled": true,
+      "delay_after_sec": 0.1,
+      "params": {
+        "condition_type": "color",
+        "anchor_hex": "#E53935",
+        "offsets": [
+          {
+            "dx": 3,
+            "dy": 0,
+            "color_hex": "#E53935",
+            "tolerance": 15
+          },
+          {
+            "dx": 0,
+            "dy": 3,
+            "color_hex": "#E53935",
+            "tolerance": 15
+          }
+        ],
+        "tolerance": 15,
+        "roi": [240, 130, 55, 45]
+      },
+      "children": [
+        {
+          "id": "step_open_signin",
+          "type": "ui_find_click",
+          "name": "点击每日签到（ADB 控件定位）",
+          "enabled": true,
+          "delay_after_sec": 0.25,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_signin",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true,
+            "timeout_sec": 3.0,
+            "poll_interval_sec": 0.2,
+            "jitter": 2,
+            "click_on_found": true,
+            "on_fail": "stop"
+          }
+        },
+        {
+          "id": "step_claim_reward",
+          "type": "find_image_click",
+          "name": "领取签到奖励（OpenCV 找图点击）",
+          "enabled": true,
+          "delay_after_sec": 0.25,
+          "params": {
+            "template_path": "assets/templates/demo_claim_btn.png",
+            "threshold": 0.85,
+            "timeout_sec": 3.0,
+            "poll_interval_sec": 0.2,
+            "roi": null,
+            "grayscale": false,
+            "multi_scale": false,
+            "offset_x": 0,
+            "offset_y": 0,
+            "jitter": 2,
+            "click_on_found": true,
+            "on_fail": "stop"
+          }
+        }
+      ]
+    },
+    {
+      "id": "step_battle_loop",
+      "type": "loop",
+      "name": "自动刷副本 2 轮",
+      "enabled": true,
+      "delay_after_sec": 0.1,
+      "params": {
+        "iterations": 2
+      },
+      "children": [
+        {
+          "id": "step_start_battle",
+          "type": "find_image_click",
+          "name": "点击开始战斗（找图点击）",
+          "enabled": true,
+          "delay_after_sec": 0.25,
+          "params": {
+            "template_path": "assets/templates/demo_battle_btn.png",
+            "threshold": 0.85,
+            "timeout_sec": 3.0,
+            "poll_interval_sec": 0.2,
+            "roi": [600, 360, 340, 150],
+            "grayscale": false,
+            "multi_scale": false,
+            "offset_x": 0,
+            "offset_y": 0,
+            "jitter": 3,
+            "click_on_found": true,
+            "on_fail": "stop"
+          }
+        },
+        {
+          "id": "step_cast_skill",
+          "type": "ocr_find_click",
+          "name": "释放大招（OCR 找字点击）",
+          "enabled": true,
+          "delay_after_sec": 0.25,
+          "params": {
+            "query": "ULTIMATE",
+            "match_mode": "contains",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [600, 370, 340, 140],
+            "timeout_sec": 3.0,
+            "poll_interval_sec": 0.2,
+            "offset_x": 0,
+            "offset_y": 0,
+            "jitter": 2,
+            "click_on_found": true,
+            "on_fail": "stop"
+          }
+        },
+        {
+          "id": "step_victory_continue",
+          "type": "ui_find_click",
+          "name": "结算界面点击继续（ADB 控件）",
+          "enabled": true,
+          "delay_after_sec": 0.25,
+          "params": {
+            "text": "CONTINUE",
+            "text_contains": "",
+            "resource_id": "",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true,
+            "timeout_sec": 3.0,
+            "poll_interval_sec": 0.2,
+            "jitter": 2,
+            "click_on_found": true,
+            "on_fail": "stop"
+          }
+        }
+      ]
+    }
+  ]
+}

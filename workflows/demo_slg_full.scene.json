@@ -1,0 +1,376 @@
+{
+  "kind": "scene_profile",
+  "name": "SLG 全流程演示（过新手教程 → 建筑升级 → 野外采集）",
+  "description": "配合【内置 SLG 全流程模拟器】一键演示自动跳过剧情、领取新手章节奖励、主城市政厅升级+联盟帮助，以及切世界大地图搜索并派兵采集。",
+  "version": "1.0",
+  "poll_interval_sec": 0.12,
+  "max_runtime_sec": 0.0,
+  "idle_timeout_sec": 15.0,
+  "idle_fallback_action": "press_back",
+  "safe_tap_xy": [20, 20],
+  "rules": [
+    {
+      "id": "demo_tut_skip",
+      "name": "新手教程-跳过剧情对话",
+      "enabled": true,
+      "priority": 150,
+      "category": "新手教程",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "SKIP",
+            "match_mode": "contains",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [790, 70, 155, 75]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_tut_claim",
+      "name": "新手教程-领取章节引导奖励",
+      "enabled": true,
+      "priority": 145,
+      "category": "新手教程",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_full_claim_quest.png",
+            "threshold": 0.85,
+            "roi": [320, 330, 320, 105],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_upgrade_confirm",
+      "name": "建筑升级-确认升级市政厅",
+      "enabled": true,
+      "priority": 115,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "UPGRADE",
+            "match_mode": "exact",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [330, 345, 300, 105]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_alliance_help",
+      "name": "建筑升级-点击联盟帮助加速",
+      "enabled": true,
+      "priority": 110,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_full_help.png",
+            "threshold": 0.85,
+            "roi": [395, 190, 175, 90],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_build_idle",
+      "name": "建筑升级-点击空闲建造队列",
+      "enabled": true,
+      "priority": 100,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_full_build_idle.png",
+            "threshold": 0.85,
+            "roi": [15, 130, 225, 95],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_gather_march",
+      "name": "野外采集-点击行军出征",
+      "enabled": true,
+      "priority": 85,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "MARCH",
+            "match_mode": "exact",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [335, 345, 290, 105]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.25,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_gather_tile",
+      "name": "野外采集-资源点点击采集",
+      "enabled": true,
+      "priority": 80,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "GATHER",
+            "match_mode": "exact",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [345, 340, 270, 105]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.25,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_search_go",
+      "name": "野外采集-搜索农田资源点",
+      "enabled": true,
+      "priority": 75,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "SEARCH",
+            "match_mode": "contains",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [320, 340, 320, 105]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.25,
+      "max_triggers": 0,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_world_search_btn",
+      "name": "野外采集-世界地图点击搜索图标",
+      "enabled": true,
+      "priority": 65,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_full_search.png",
+            "threshold": 0.85,
+            "roi": [18, 330, 195, 95],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 2,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_world_return_city",
+      "name": "通用导航-采集完成返回主城",
+      "enabled": true,
+      "priority": 45,
+      "category": "通用导航",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_back_city",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 1,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_city_to_world",
+      "name": "野外采集-升级完成前往世界大地图",
+      "enabled": true,
+      "priority": 40,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_world_map",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 1,
+      "delay_after_sec": 0.15
+    },
+    {
+      "id": "demo_all_complete_stop",
+      "name": "通用导航-教程/升级/采集全部完成自动停机",
+      "enabled": true,
+      "priority": 10,
+      "category": "通用导航",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_world_map",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        }
+      ],
+      "action_mode": "stop_machine",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 0,
+      "steps": [],
+      "cooldown_sec": 0.0,
+      "max_triggers": 1,
+      "delay_after_sec": 0.0
+    }
+  ]
+}

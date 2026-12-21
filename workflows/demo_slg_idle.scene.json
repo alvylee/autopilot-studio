@@ -1,0 +1,373 @@
+{
+  "kind": "scene_profile",
+  "name": "SLG 挂机全自动状态机演示（收菜/清红点/领邮件/世界采集）",
+  "description": "展示如何用界面状态机处理随机弹窗、主城收菜、多点找色清红点、领邮件、切世界地图采集派兵，以及日常完成后自动停机。",
+  "version": "1.0",
+  "poll_interval_sec": 0.15,
+  "max_runtime_sec": 0.0,
+  "idle_timeout_sec": 15.0,
+  "idle_fallback_action": "press_back",
+  "safe_tap_xy": [20, 20],
+  "rules": [
+    {
+      "id": "slg_popup_close",
+      "name": "关闭随机公告弹窗",
+      "enabled": true,
+      "priority": 100,
+      "category": "异常/弹窗",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "CLOSE",
+            "match_mode": "contains",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [330, 340, 300, 100]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_mail_claim",
+      "name": "邮件界面-一键领取",
+      "enabled": true,
+      "priority": 90,
+      "category": "收菜/红点",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_claim_all.png",
+            "threshold": 0.85,
+            "roi": [320, 350, 320, 105],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_mail_back",
+      "name": "邮件界面-领完返回主城",
+      "enabled": true,
+      "priority": 85,
+      "category": "通用导航",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_mail_back",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        },
+        {
+          "type": "image",
+          "negate": true,
+          "params": {
+            "template_path": "assets/templates/slg_claim_all.png",
+            "threshold": 0.85,
+            "roi": [320, 350, 320, 105],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_march_confirm",
+      "name": "行军弹窗-点击立即出征",
+      "enabled": true,
+      "priority": 80,
+      "category": "采集/刷野",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_march_now.png",
+            "threshold": 0.85,
+            "roi": [330, 340, 300, 105],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_city_harvest",
+      "name": "主城-收取农田资源(找图)",
+      "enabled": true,
+      "priority": 65,
+      "category": "收菜/红点",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/slg_harvest.png",
+            "threshold": 0.85,
+            "roi": [200, 210, 230, 105],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_city_mail_reddot",
+      "name": "主城-邮件红点提醒(多点找色)",
+      "enabled": true,
+      "priority": 60,
+      "category": "收菜/红点",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "color",
+          "negate": false,
+          "params": {
+            "anchor_hex": "#E53935",
+            "offsets": [
+              { "dx": 3, "dy": 0, "color_hex": "#E53935", "tolerance": 15 },
+              { "dx": 0, "dy": 3, "color_hex": "#E53935", "tolerance": 15 }
+            ],
+            "tolerance": 15,
+            "roi": [885, 105, 45, 40]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": -55,
+      "click_offset_y": 20,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_city_event_reddot",
+      "name": "主城-活动红点领取(多点找色)",
+      "enabled": true,
+      "priority": 55,
+      "category": "收菜/红点",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "color",
+          "negate": false,
+          "params": {
+            "anchor_hex": "#E53935",
+            "offsets": [
+              { "dx": 3, "dy": 0, "color_hex": "#E53935", "tolerance": 15 },
+              { "dx": 0, "dy": 3, "color_hex": "#E53935", "tolerance": 15 }
+            ],
+            "tolerance": 15,
+            "roi": [885, 195, 45, 40]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": -55,
+      "click_offset_y": 20,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 0,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_world_gather",
+      "name": "世界地图-采集5级矿点(OCR)",
+      "enabled": true,
+      "priority": 45,
+      "category": "采集/刷野",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "GATHER",
+            "match_mode": "contains",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [300, 195, 260, 110]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 0.3,
+      "max_triggers": 2,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_world_back_city",
+      "name": "世界地图-采集完返回主城",
+      "enabled": true,
+      "priority": 35,
+      "category": "通用导航",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_back_city",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 1,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_city_to_world",
+      "name": "主城-前往世界大地图",
+      "enabled": true,
+      "priority": 30,
+      "category": "采集/刷野",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_world",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 2,
+      "steps": [],
+      "cooldown_sec": 0.5,
+      "max_triggers": 1,
+      "delay_after_sec": 0.2
+    },
+    {
+      "id": "slg_all_done_stop",
+      "name": "主城-日常收菜与采集全部完成自动停机",
+      "enabled": true,
+      "priority": 10,
+      "category": "通用导航",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ui",
+          "negate": false,
+          "params": {
+            "text": "",
+            "text_contains": "",
+            "resource_id": "btn_world",
+            "content_desc": "",
+            "class_name": "",
+            "clickable_only": true
+          }
+        },
+        {
+          "type": "image",
+          "negate": true,
+          "params": {
+            "template_path": "assets/templates/slg_harvest.png",
+            "threshold": 0.85,
+            "roi": [200, 210, 230, 105],
+            "grayscale": false,
+            "multi_scale": false
+          }
+        }
+      ],
+      "action_mode": "stop_machine",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 0,
+      "steps": [],
+      "cooldown_sec": 0.0,
+      "max_triggers": 1,
+      "delay_after_sec": 0.0
+    }
+  ]
+}
