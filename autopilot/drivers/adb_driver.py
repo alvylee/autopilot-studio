@@ -52,8 +52,47 @@ ANDROID_KEY_MAP: dict[str, str] = {
 }
 
 
+def _find_adb_from_running_processes() -> Optional[str]:
+    """On Windows, inspect running emulator processes (MuMu/LDPlayer/Nox/BlueStacks) to locate bundled adb.exe."""
+    if platform.system() != "Windows":
+        return None
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "Get-Process | Where-Object { $_.Path -match 'MuMu|Netease|leidian|LDPlayer|Nox|MEmu|BlueStacks' } | Select-Object -ExpandProperty Path -Unique",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4.0, creationflags=flags)
+        if proc.returncode != 0:
+            return None
+        for line in proc.stdout.splitlines():
+            exe_path = line.strip()
+            if not exe_path:
+                continue
+            cur_dir = os.path.dirname(exe_path)
+            # Check same dir, parent dir, and common sibling subdirs (shell, nx_main, vmonitor/bin)
+            search_dirs = [
+                cur_dir,
+                os.path.dirname(cur_dir),
+                os.path.join(os.path.dirname(cur_dir), "shell"),
+                os.path.join(os.path.dirname(cur_dir), "nx_main"),
+                os.path.join(os.path.dirname(cur_dir), "nx_device", "12.0", "shell"),
+                os.path.join(cur_dir, "shell"),
+            ]
+            for d in search_dirs:
+                for name in ("adb.exe", "nox_adb.exe", "adb_server.exe"):
+                    cand = os.path.join(d, name)
+                    if os.path.isfile(cand):
+                        return cand
+    except Exception:
+        return None
+    return None
+
+
 def find_adb_executable(custom_path: Optional[str] = None) -> str:
-    """Locate adb binary on PATH or common Windows emulator/SDK install paths."""
+    """Locate adb binary via custom path, PATH, running emulator process, or common Windows drives."""
     if custom_path and os.path.isfile(custom_path):
         return custom_path
 
@@ -62,27 +101,46 @@ def find_adb_executable(custom_path: Optional[str] = None) -> str:
         return found
 
     if platform.system() == "Windows":
-        candidates = [
-            os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
-            r"C:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
-            r"C:\Program Files\Netease\MuMu Player 12\shell\adb.exe",
-            r"C:\leidian\LDPlayer9\adb.exe",
-            r"D:\leidian\LDPlayer9\adb.exe",
-            r"C:\Program Files (x86)\Nox\bin\nox_adb.exe",
-            r"C:\Program Files\Microvirt\MEmu\adb.exe",
+        # 1. Inspect running emulator processes first (works on ANY drive/folder!)
+        from_proc = _find_adb_from_running_processes()
+        if from_proc:
+            return from_proc
+
+        # 2. Check Android SDK & common install folders across C/D/E/F drives
+        sdk_adb = os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe")
+        if os.path.isfile(sdk_adb):
+            return sdk_adb
+
+        rel_paths = [
+            r"Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
+            r"Program Files\Netease\MuMu Player 12\shell\adb.exe",
+            r"Program Files\Netease\MuMuPlayerGlobal-12.0\shell\adb.exe",
+            r"Program Files\Netease\MuMu\nx_main\adb.exe",
+            r"Program Files\Netease\MuMu\nx_device\12.0\shell\adb.exe",
+            r"Netease\MuMuPlayer-12.0\shell\adb.exe",
+            r"MuMuPlayer-12.0\shell\adb.exe",
+            r"MuMu\nx_main\adb.exe",
+            r"leidian\LDPlayer9\adb.exe",
+            r"LDPlayer\LDPlayer9\adb.exe",
+            r"Program Files (x86)\Nox\bin\nox_adb.exe",
+            r"Program Files\Microvirt\MEmu\adb.exe",
+            r"Program Files\BlueStacks_nxt\HD-Adb.exe",
         ]
-        for path in candidates:
-            if os.path.isfile(path):
-                return path
+        for drive in ("C", "D", "E", "F"):
+            for rel in rel_paths:
+                cand = f"{drive}:\\{rel}"
+                if os.path.isfile(cand):
+                    return cand
 
     return "adb"
 
 
 class EmulatorScanner:
-    """Discovers connected ADB devices and probes common emulator TCP ports."""
+    """Discovers connected ADB devices and probes common & MuMu dynamic emulator TCP ports."""
 
     def __init__(self, adb_path: Optional[str] = None) -> None:
         self.adb_path = find_adb_executable(adb_path)
+        self.last_error: str = ""
 
     def _run_adb(self, args: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
         creationflags = 0
@@ -98,9 +156,11 @@ class EmulatorScanner:
             )
             return proc.returncode, proc.stdout, proc.stderr
         except FileNotFoundError:
-            return -1, "", f"ADB executable not found: {self.adb_path}"
+            self.last_error = f"未找到 adb 可执行文件 ({self.adb_path})，请点击【手动连ADB】指定 MuMu 目录下的 adb.exe"
+            return -1, "", self.last_error
         except subprocess.TimeoutExpired:
-            return -2, "", "ADB command timed out"
+            self.last_error = "ADB 命令执行超时"
+            return -2, "", self.last_error
 
     @staticmethod
     def _is_port_open(host: str, port: int, timeout: float = 0.15) -> bool:
@@ -110,28 +170,87 @@ class EmulatorScanner:
         except OSError:
             return False
 
+    def _discover_mumu_manager_ports(self) -> list[tuple[str, int]]:
+        """Query MuMuManager.exe (bundled alongside MuMu 12 adb.exe) for exact live ADB ports."""
+        if platform.system() != "Windows":
+            return []
+        adb_dir = os.path.dirname(self.adb_path)
+        candidates = [
+            os.path.join(adb_dir, "MuMuManager.exe"),
+            os.path.join(os.path.dirname(adb_dir), "shell", "MuMuManager.exe"),
+            os.path.join(os.path.dirname(adb_dir), "nx_main", "MuMuManager.exe"),
+        ]
+        mgr = next((p for p in candidates if os.path.isfile(p)), None)
+        if not mgr:
+            return []
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            import json as _json
+
+            proc = subprocess.run(
+                [mgr, "info", "-v", "all"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                creationflags=flags,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return []
+            data = _json.loads(proc.stdout)
+            items = [data] if isinstance(data, dict) and "adb_port" in data else (
+                list(data.values()) if isinstance(data, dict) else []
+            )
+            ports: list[tuple[str, int]] = []
+            for item in items:
+                if isinstance(item, dict) and item.get("adb_port"):
+                    port = int(item["adb_port"])
+                    name = str(item.get("name") or f"MuMu #{item.get('index', 0)}")
+                    ports.append((name, port))
+            return ports
+        except Exception:
+            return []
+
+    def connect_address(self, address: str) -> tuple[bool, str]:
+        """Manually connect ADB to an address like 127.0.0.1:16384 or a bare port like 16384."""
+        addr = address.strip()
+        if addr.isdigit():
+            addr = f"127.0.0.1:{addr}"
+        rc, out, err = self._run_adb(["connect", addr], timeout=5.0)
+        msg = (out or err).strip()
+        if rc == 0 and ("connected" in msg.lower() or "already" in msg.lower()):
+            return True, msg
+        return False, msg or f"连接 {addr} 失败 (rc={rc})"
+
     def scan_and_connect_emulators(self) -> list[str]:
-        """Probe common localhost emulator ports and connect any active ones."""
+        """Probe MuMuManager dynamic ports and common localhost emulator ports and connect active ones."""
+        self.last_error = ""
         connected: list[str] = []
         seen_ports: set[int] = set()
-        for label, port in KNOWN_EMULATOR_PORTS:
+
+        candidates = list(self._discover_mumu_manager_ports()) + list(KNOWN_EMULATOR_PORTS)
+        for label, port in candidates:
             if port in seen_ports:
                 continue
             seen_ports.add(port)
             if self._is_port_open("127.0.0.1", port):
                 addr = f"127.0.0.1:{port}"
                 rc, out, _ = self._run_adb(["connect", addr], timeout=3.0)
+                if rc == -1:
+                    break
                 if rc == 0 and ("connected" in out.lower() or "already" in out.lower()):
                     connected.append(f"{label} ({addr})")
         return connected
 
     def list_devices(self, auto_scan_emulators: bool = False) -> list[DeviceInfo]:
         """List all ADB devices currently visible to the ADB server."""
+        self.last_error = ""
         if auto_scan_emulators:
             self.scan_and_connect_emulators()
 
-        rc, out, _ = self._run_adb(["devices", "-l"], timeout=5.0)
+        rc, out, err = self._run_adb(["devices", "-l"], timeout=5.0)
         if rc != 0:
+            if not self.last_error:
+                self.last_error = err.strip() or f"adb devices 返回错误码 {rc}"
             return []
 
         devices: list[DeviceInfo] = []

@@ -75,6 +75,7 @@ class MainWindow(QMainWindow):
 
         self._devices: list[DeviceInfo] = []
         self._driver: Optional[DeviceDriver] = None
+        self._custom_adb_path: Optional[str] = None
 
         # Mode 1: Game Scene State Machine
         self._scene_profile = SceneProfile(name="SLG 挂机状态机")
@@ -140,9 +141,14 @@ class MainWindow(QMainWindow):
         tb.addWidget(self._device_combo)
 
         btn_scan = QPushButton("扫描模拟器")
-        btn_scan.setToolTip("自动探测雷电/MuMu/夜神/逍遥/蓝叠常见本地 ADB 端口")
+        btn_scan.setToolTip("自动查找 MuMu/雷电/夜神/逍遥/蓝叠的 adb.exe 与端口并连接")
         btn_scan.clicked.connect(lambda: self._refresh_device_list(scan_emulators=True))
         tb.addWidget(btn_scan)
+
+        btn_manual_adb = QPushButton("手动连ADB")
+        btn_manual_adb.setToolTip("手动输入模拟器 ADB 端口（如 16384）或指定 adb.exe 路径")
+        btn_manual_adb.clicked.connect(self._manual_connect_adb_dialog)
+        tb.addWidget(btn_manual_adb)
 
         btn_refresh_dev = QPushButton("刷新列表")
         btn_refresh_dev.clicked.connect(lambda: self._refresh_device_list(scan_emulators=False))
@@ -547,21 +553,74 @@ class MainWindow(QMainWindow):
             ),
         ]
 
-        scanner = EmulatorScanner()
+        scanner = EmulatorScanner(adb_path=self._custom_adb_path)
         if scan_emulators:
+            self._append_log("INFO", f"正在使用 ADB 路径扫描模拟器: {scanner.adb_path}")
             found_emus = scanner.scan_and_connect_emulators()
             if found_emus:
                 self._append_log("SUCCESS", f"自动发现并连接模拟器: {', '.join(found_emus)}")
+            elif scanner.last_error:
+                self._append_log("WARN", scanner.last_error)
             else:
-                self._append_log("INFO", "未检测到常见本地模拟器 ADB 端口，请确认模拟器已启动并开启 ADB 调试。")
+                self._append_log("WARN", "未检测到常见本地模拟器端口，请确认 MuMu 已启动并开启 ADB 调试，或点【手动连ADB】输入端口。")
         adb_devices = scanner.list_devices(auto_scan_emulators=False)
+        if scanner.last_error and not scan_emulators:
+            self._append_log("WARN", scanner.last_error)
         devices.extend(adb_devices)
         devices.extend(PCWindowDriver.list_windows())
 
         self._devices = devices
-        for dev in devices:
+        first_adb_idx = -1
+        for i, dev in enumerate(devices):
             self._device_combo.addItem(dev.display_name, dev)
-        self._append_log("INFO", f"设备列表已刷新，共 {len(devices)} 个目标（ADB 在线 {len(adb_devices)} 台）。")
+            if dev.driver_type == "adb" and first_adb_idx == -1:
+                first_adb_idx = i
+
+        if scan_emulators and first_adb_idx >= 0:
+            self._device_combo.setCurrentIndex(first_adb_idx)
+        self._append_log("INFO", f"设备列表已刷新，共 {len(devices)} 个目标（ADB 在线 {len(adb_devices)} 台，ADB={scanner.adb_path}）。")
+
+    def _manual_connect_adb_dialog(self) -> None:
+        scanner = EmulatorScanner(adb_path=self._custom_adb_path)
+        # If adb binary isn't found on disk or PATH, let user browse to MuMu's adb.exe first
+        import os as _os
+        import shutil as _shutil
+
+        adb_exists = _os.path.isfile(scanner.adb_path) or (_shutil.which(scanner.adb_path) is not None)
+        if not adb_exists:
+            ans = QMessageBox.question(
+                self,
+                "未自动找到 adb.exe",
+                "当前未在系统 PATH 或常见目录中找到 adb.exe。\n"
+                "是否手动选择 MuMu 模拟器安装目录下的 shell\\adb.exe（或 nx_main\\adb.exe）？",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                picked, _ = QFileDialog.getOpenFileName(
+                    self, "选择 adb.exe", "C:\\", "ADB Executable (adb.exe nox_adb.exe HD-Adb.exe *.exe)"
+                )
+                if picked:
+                    self._custom_adb_path = picked
+                    scanner = EmulatorScanner(adb_path=self._custom_adb_path)
+
+        addr, ok = QInputDialog.getText(
+            self,
+            "手动连接 ADB 模拟器",
+            f"当前 ADB: {scanner.adb_path}\n请输入模拟器 ADB 端口或地址（MuMu 12 默认 16384，可在 MuMu【问题诊断】里查看实际端口）：",
+            text="127.0.0.1:16384",
+        )
+        if not ok or not addr.strip():
+            return
+        success, msg = scanner.connect_address(addr.strip())
+        if success:
+            self._append_log("SUCCESS", f"手动 ADB 连接成功: {msg}")
+            self._refresh_device_list(scan_emulators=False)
+            for i, dev in enumerate(self._devices):
+                if dev.driver_type == "adb":
+                    self._device_combo.setCurrentIndex(i)
+                    break
+        else:
+            self._append_log("ERROR", f"手动 ADB 连接失败: {msg}")
+            QMessageBox.warning(self, "ADB 连接失败", msg)
 
     def _toggle_connect(self) -> None:
         if self._driver is not None and self._driver.is_connected:
