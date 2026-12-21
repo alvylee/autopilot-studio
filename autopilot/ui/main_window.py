@@ -237,6 +237,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.request_manual_adb.connect(self._manual_connect_adb_dialog)
         self._simple_panel.request_connect_demo.connect(self._quick_connect_demo)
         self._simple_panel.request_module_toggle.connect(self._toggle_scene_category)
+        self._simple_panel.request_world_target_changed.connect(self._apply_world_target)
         self._simple_panel.request_guided_crop.connect(self._start_guided_crop)
         self._simple_panel.request_teach_button.connect(self._start_teach_button)
         self._simple_panel.request_start_stop.connect(self._on_simple_start_stop)
@@ -1047,12 +1048,48 @@ class MainWindow(QMainWindow):
                     return True
         return False
 
+    def _apply_world_target(self, target_id: str) -> None:
+        """Configure search target tab and Attack vs Gather rules based on Simple Mode dropdown."""
+        tab_queries = {
+            "barbarian": ("野蛮人|Barbarian", "攻打野蛮人"),
+            "food": ("农田|Cropland|Food", "采集农田（粮食）"),
+            "wood": ("伐木|Logging|Wood", "采集伐木场（木材）"),
+            "stone": ("采石|Stone", "采集采石场（石头）"),
+            "gold": ("金矿|Gold", "采集金矿（金币）"),
+            "resource_current": ("", "采集资源（按当前选中项）"),
+        }
+        query, label = tab_queries.get(target_id, ("", target_id))
+        is_barb = target_id == "barbarian"
+
+        for rule in self._scene_profile.rules:
+            if rule.id == "mumu_search_select_target_tab":
+                rule.enabled = bool(query)
+                if query and rule.conditions:
+                    rule.conditions[0].params["query"] = query
+            elif rule.id in ("mumu_barbarian_attack_btn", "mumu_ap_empty_close"):
+                rule.enabled = is_barb
+            elif rule.id == "mumu_gather_tile_btn":
+                rule.enabled = not is_barb
+
+        self._rebuild_scene_tree()
+        self._simple_panel.set_live_hint(f"已切换野外目标为：【{label}】。", color="#93C5FD")
+        self._append_log("INFO", f"已切换野外搜索目标为: {label}")
+
     def _toggle_scene_category(self, category: str, enabled: bool) -> None:
         changed = 0
+        target_cats = {category}
+        if category == "野外采集" and not enabled:
+            target_cats.add("攻打野蛮人")
         for rule in self._scene_profile.rules:
-            if rule.category == category:
+            if rule.category in target_cats:
                 rule.enabled = enabled
                 changed += 1
+        # Keep search target tab & attack/gather rules aligned with selected world target when re-enabling
+        if category == "野外采集" and enabled and hasattr(self, "_simple_panel"):
+            cur_tgt = self._simple_panel._world_target_cb.currentData()
+            if cur_tgt:
+                self._apply_world_target(str(cur_tgt))
+                return
         if changed:
             selected_rule = self._scene_editor.current_rule()
             self._rebuild_scene_tree(select_rule_id=selected_rule.id if selected_rule else None)

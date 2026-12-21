@@ -39,10 +39,22 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     win._cancel_guided_crop()
     assert not win._guide_banner.isVisible()
 
-    # Toggle module from Simple Mode
+    # Toggle module and switch world target between Barbarians and Resources
     win._toggle_scene_category("新手教程", False)
     assert all(not r.enabled for r in win._scene_profile.rules if r.category == "新手教程")
     win._toggle_scene_category("新手教程", True)
+
+    win._apply_world_target("barbarian")
+    by_id = {r.id: r for r in win._scene_profile.rules}
+    assert by_id["mumu_barbarian_attack_btn"].enabled is True
+    assert by_id["mumu_gather_tile_btn"].enabled is False
+    assert by_id["mumu_search_select_target_tab"].enabled is True
+    assert "野蛮人" in by_id["mumu_search_select_target_tab"].conditions[0].params["query"]
+
+    win._apply_world_target("food")
+    assert by_id["mumu_barbarian_attack_btn"].enabled is False
+    assert by_id["mumu_gather_tile_btn"].enabled is True
+    assert "农田" in by_id["mumu_search_select_target_tab"].conditions[0].params["query"]
 
     # Render Simple Mode screenshot
     simple_shot = tmp_path / "studio_simple_mode.png"

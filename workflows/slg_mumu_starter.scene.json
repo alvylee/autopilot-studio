@@ -1,8 +1,8 @@
 {
   "kind": "scene_profile",
-  "name": "SLG MuMu 零截图教程 + 建筑升级 + 野外采集（1280x720 自适应）",
-  "description": "参考开源 4X/RoK 自动化架构与 1280x720 界面布局：内置零截图离线教程引擎（聚光灯高亮检测 + 动态引导帧差 + 中英文通用正则 OCR）、建筑前置自动跳转升级、野外采集闭环，支持跨分辨率自动缩放与验证弹窗安全暂停提醒。",
-  "version": "2.0",
+  "name": "SLG MuMu 极简挂机方案（教程 + 智能前置升级 + 野外采集/打野蛮人）",
+  "description": "面向 MuMu 模拟器（1280x720 自动缩放）：支持零截图新手教程、智能识别前置建筑未完成/正在升级状态、支持野外搜索并切换资源点（农田/伐木场/采石场/金矿）或攻打野蛮人，以及验证弹窗安全暂停提醒。",
+  "version": "2.1",
   "reference_resolution": [1280, 720],
   "poll_interval_sec": 0.6,
   "max_runtime_sec": 0.0,
@@ -264,9 +264,9 @@
     },
     {
       "id": "mumu_upgrade_free",
-      "name": "建筑升级-点击「免费/Free」立即完成",
+      "name": "建筑升级-优先点击「免费/Free」立即完成",
       "enabled": true,
-      "priority": 120,
+      "priority": 122,
       "category": "建筑升级",
       "match_logic": "all",
       "conditions": [
@@ -293,10 +293,106 @@
       "delay_after_sec": 0.7
     },
     {
-      "id": "mumu_upgrade_confirm",
-      "name": "建筑升级-点击确认「升级/Upgrade」",
+      "id": "mumu_upgrade_prereq_go",
+      "name": "建筑升级-前置建筑未达标优先点「前往/Go」跳转",
       "enabled": true,
-      "priority": 115,
+      "priority": 118,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(前往|Go)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [720, 170, 440, 380]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.0
+    },
+    {
+      "id": "mumu_upgrade_prereq_busy_close",
+      "name": "建筑升级-前置升级中或队列忙碌时关闭弹窗等待",
+      "enabled": true,
+      "priority": 116,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "升级中|建造中|队列已满|资源不足|加速|Speedup|Upgrading|Queue Full",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.5,
+            "roi": [520, 160, 680, 490]
+          }
+        },
+        {
+          "type": "ocr",
+          "negate": true,
+          "params": {
+            "query": "^(前往|Go)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [720, 170, 440, 380]
+          }
+        },
+        {
+          "type": "ocr",
+          "negate": true,
+          "params": {
+            "query": "免费|Free",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [350, 180, 700, 480]
+          }
+        }
+      ],
+      "action_mode": "steps",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [
+        {
+          "id": "close_busy_upgrade_modal",
+          "type": "tap",
+          "name": "点击空白安全区关闭升级窗口",
+          "enabled": true,
+          "delay_after_sec": 0.5,
+          "params": {
+            "x": 1220,
+            "y": 60,
+            "jitter": 6,
+            "click_count": 1
+          }
+        }
+      ],
+      "cooldown_sec": 10.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.0
+    },
+    {
+      "id": "mumu_upgrade_confirm",
+      "name": "建筑升级-前置已满足时点击「升级/Upgrade」",
+      "enabled": true,
+      "priority": 114,
       "category": "建筑升级",
       "match_logic": "all",
       "conditions": [
@@ -310,6 +406,28 @@
             "min_confidence": 0.58,
             "roi": [560, 470, 560, 210]
           }
+        },
+        {
+          "type": "ocr",
+          "negate": true,
+          "params": {
+            "query": "^(前往|Go)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [720, 170, 440, 380]
+          }
+        },
+        {
+          "type": "ocr",
+          "negate": true,
+          "params": {
+            "query": "升级中|建造中|队列已满|资源不足|加速|Speedup",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.5,
+            "roi": [520, 160, 680, 490]
+          }
         }
       ],
       "action_mode": "click_matched",
@@ -318,7 +436,7 @@
       "click_offset_y": 0,
       "jitter": 5,
       "steps": [],
-      "cooldown_sec": 2.0,
+      "cooldown_sec": 2.5,
       "max_triggers": 0,
       "delay_after_sec": 0.9
     },
@@ -383,36 +501,6 @@
       "delay_after_sec": 0.6
     },
     {
-      "id": "mumu_upgrade_prereq_go",
-      "name": "建筑升级-前置建筑不足点击「前往/Go」跳转",
-      "enabled": true,
-      "priority": 105,
-      "category": "建筑升级",
-      "match_logic": "all",
-      "conditions": [
-        {
-          "type": "ocr",
-          "negate": false,
-          "params": {
-            "query": "^(前往|Go)$",
-            "match_mode": "regex",
-            "case_sensitive": false,
-            "min_confidence": 0.58,
-            "roi": [780, 210, 340, 340]
-          }
-        }
-      ],
-      "action_mode": "click_matched",
-      "click_condition_index": 0,
-      "click_offset_x": 0,
-      "click_offset_y": 0,
-      "jitter": 4,
-      "steps": [],
-      "cooldown_sec": 2.5,
-      "max_triggers": 0,
-      "delay_after_sec": 1.0
-    },
-    {
       "id": "mumu_build_idle_icon",
       "name": "建筑升级-点击左侧空闲建造队列",
       "enabled": true,
@@ -438,13 +526,57 @@
       "click_offset_y": 0,
       "jitter": 4,
       "steps": [],
-      "cooldown_sec": 4.0,
+      "cooldown_sec": 8.0,
+      "max_triggers": 0,
+      "delay_after_sec": 1.0
+    },
+    {
+      "id": "mumu_ap_empty_close",
+      "name": "攻打野蛮人-行动力不足时关闭提示",
+      "enabled": true,
+      "priority": 95,
+      "category": "攻打野蛮人",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "行动力不足|Insufficient Action Points|补充行动力",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [240, 140, 800, 440]
+          }
+        }
+      ],
+      "action_mode": "steps",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [
+        {
+          "id": "close_ap_popup",
+          "type": "tap",
+          "name": "点击空白处关闭行动力弹窗",
+          "enabled": true,
+          "delay_after_sec": 0.5,
+          "params": {
+            "x": 1220,
+            "y": 60,
+            "jitter": 5,
+            "click_count": 1
+          }
+        }
+      ],
+      "cooldown_sec": 20.0,
       "max_triggers": 0,
       "delay_after_sec": 1.0
     },
     {
       "id": "mumu_gather_march",
-      "name": "野外采集-点击「行军/March」派兵出征",
+      "name": "野外通用-点击「行军/出征/March」派兵",
       "enabled": true,
       "priority": 90,
       "category": "野外采集",
@@ -474,7 +606,7 @@
     },
     {
       "id": "mumu_gather_create_troop",
-      "name": "野外采集-点击「创建部队/New Troops」",
+      "name": "野外通用-点击「创建部队/New Troops」",
       "enabled": true,
       "priority": 85,
       "category": "野外采集",
@@ -503,22 +635,22 @@
       "delay_after_sec": 0.8
     },
     {
-      "id": "mumu_gather_tile_btn",
-      "name": "野外采集-资源点点击「采集/Gather」",
+      "id": "mumu_barbarian_attack_btn",
+      "name": "攻打野蛮人-点击野蛮人「攻击/Attack」按钮",
       "enabled": true,
-      "priority": 80,
-      "category": "野外采集",
+      "priority": 82,
+      "category": "攻打野蛮人",
       "match_logic": "all",
       "conditions": [
         {
           "type": "ocr",
           "negate": false,
           "params": {
-            "query": "^(采集|Gather)$",
+            "query": "^(攻击|Attack)$",
             "match_mode": "regex",
             "case_sensitive": false,
-            "min_confidence": 0.58,
-            "roi": [540, 320, 560, 340]
+            "min_confidence": 0.55,
+            "roi": [540, 320, 560, 350]
           }
         }
       ],
@@ -533,8 +665,79 @@
       "delay_after_sec": 0.9
     },
     {
+      "id": "mumu_gather_tile_btn",
+      "name": "野外采集-点击资源点「采集/Gather」按钮",
+      "enabled": true,
+      "priority": 80,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(采集|Gather)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.58,
+            "roi": [540, 320, 560, 350]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 5,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.9
+    },
+    {
+      "id": "mumu_search_select_target_tab",
+      "name": "野外搜索-自动切换搜索目标标签（野蛮人/农田/伐木/采石/金矿）",
+      "enabled": false,
+      "priority": 78,
+      "category": "野外采集",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "野蛮人|Barbarian",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [140, 540, 1020, 165]
+          }
+        },
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "^(搜索|Search)$",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.55,
+            "roi": [160, 440, 960, 220]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": -18,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 12.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.5
+    },
+    {
       "id": "mumu_gather_search_confirm",
-      "name": "野外采集-点击「搜索/Search」并点开中心矿点",
+      "name": "野外搜索-点击「搜索/Search」并点开中心目标",
       "enabled": true,
       "priority": 75,
       "category": "野外采集",
@@ -548,7 +751,7 @@
             "match_mode": "regex",
             "case_sensitive": false,
             "min_confidence": 0.58,
-            "roi": [160, 480, 960, 210]
+            "roi": [160, 440, 960, 230]
           }
         }
       ],
@@ -561,7 +764,7 @@
         {
           "id": "wait_cam_pan",
           "type": "wait",
-          "name": "等待镜头定位矿点",
+          "name": "等待镜头定位目标",
           "enabled": true,
           "delay_after_sec": 0.0,
           "params": {
@@ -572,7 +775,7 @@
         {
           "id": "tap_center_node",
           "type": "tap",
-          "name": "点击屏幕中心打开矿点",
+          "name": "点击屏幕中心打开目标",
           "enabled": true,
           "delay_after_sec": 0.4,
           "params": {
@@ -589,7 +792,7 @@
     },
     {
       "id": "mumu_world_search_icon",
-      "name": "野外采集-世界地图左下角放大镜搜索(60,540附近)",
+      "name": "野外搜索-世界地图左下角放大镜搜索(60,540附近)",
       "enabled": true,
       "priority": 60,
       "category": "野外采集",

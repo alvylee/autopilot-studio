@@ -186,3 +186,43 @@ def test_reference_resolution_roi_scaling() -> None:
     assert evals[0].matched is True
 
 
+def test_upgrade_prerequisite_priority_and_busy_blocking() -> None:
+    import cv2
+    import numpy as np
+
+    profile = SceneProfile.load_json(PROJECT_ROOT / "workflows" / "slg_mumu_starter.scene.json")
+    upgrade_rules = [r for r in profile.sorted_rules() if r.category == "建筑升级" and r.enabled]
+
+    driver = MockSLGDriver()
+    engine = SceneEngine(driver=driver, base_dir=PROJECT_ROOT)
+
+    def _make_upgrade_screen(prereq_text: str) -> np.ndarray:
+        img = np.full((720, 1280, 3), 38, dtype=np.uint8)
+        # Upgrade button at bottom right inside ROI [560, 470, 560, 210]
+        cv2.rectangle(img, (760, 520), (960, 595), (60, 145, 70), -1)
+        cv2.putText(img, "Upgrade", (795, 570), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 3)
+        if prereq_text:
+            # Prerequisite status / Go button inside ROI [720, 170, 440, 380]
+            cv2.rectangle(img, (840, 250), (1080, 325), (65, 115, 190), -1)
+            cv2.putText(img, prereq_text, (875, 300), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
+        return img
+
+    def _winner_id(screen: np.ndarray) -> str:
+        ocr_cache = {}
+        for r in upgrade_rules:
+            ev = engine.evaluate_rule(r, screen, ocr_cache=ocr_cache, ref_res=[1280, 720])
+            if ev.matched:
+                return r.id
+        return ""
+
+    # 1. Missing prerequisite ("Go") -> must click Go, NOT Upgrade!
+    assert _winner_id(_make_upgrade_screen("Go")) == "mumu_upgrade_prereq_go"
+
+    # 2. Prerequisite currently upgrading ("Speedup") -> must close modal to wait, NOT Upgrade!
+    assert _winner_id(_make_upgrade_screen("Speedup")) == "mumu_upgrade_prereq_busy_close"
+
+    # 3. All prerequisites met (only "Upgrade" visible) -> clicks Upgrade!
+    assert _winner_id(_make_upgrade_screen("")) == "mumu_upgrade_confirm"
+
+
+

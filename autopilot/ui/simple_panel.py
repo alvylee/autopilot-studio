@@ -8,6 +8,7 @@ from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -55,6 +56,7 @@ class SimpleModePanel(QWidget):
     request_manual_adb = Signal()
     request_connect_demo = Signal()
     request_module_toggle = Signal(str, bool)  # category_name, enabled
+    request_world_target_changed = Signal(str)  # resource_current | barbarian | food | wood | stone | gold
     request_guided_crop = Signal(str, str, str)  # slot_id, rel_path, prompt_text
     request_teach_button = Signal()
     request_start_stop = Signal()
@@ -162,24 +164,41 @@ class SimpleModePanel(QWidget):
         # 2B: Building Upgrade
         upg_box, upg_lay = self._make_feature_subcard(
             category="建筑升级",
-            title="自动建筑升级",
-            desc="自动点免费完成、确认升级、前置不足自动跳转；只需框选下面 1~2 个图标：",
+            title="自动建筑升级（智能前置判断）",
+            desc="优先点免费完成；前置不足自动点「前往」跳转；前置正在升级中或队列忙时自动关闭弹窗等待，不卡死。",
         )
         self._upg_status_lbl = QLabel()
-        self._upg_status_lbl.setStyleSheet("font-size: 12px;")
+        self._upg_status_lbl.setStyleSheet("font-size: 12px; border: none;")
         upg_lay.addWidget(self._upg_status_lbl)
         for slot_id in ("build_idle", "upgrade_icon", "alliance_help"):
             upg_lay.addWidget(self._create_slot_button(slot_id))
         vbox.addWidget(upg_box)
 
-        # 2C: World Gathering
+        # 2C: World Gathering & Barbarian Hunting
         gath_box, gath_lay = self._make_feature_subcard(
             category="野外采集",
-            title="自动野外采集",
-            desc="自动搜索矿点 → 点开中心矿点 → 采集 → 派兵行军；只需框选左下角放大镜：",
+            title="自动野外搜索（采集资源 / 攻打野蛮人）",
+            desc="支持搜索资源点采集，也支持搜索野蛮人自动发起攻击！先选下方目标，再框选左下角放大镜：",
         )
+        tgt_row = QHBoxLayout()
+        tgt_lbl = QLabel("野外目标:")
+        tgt_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px; border: none;")
+        self._world_target_cb = QComboBox()
+        self._world_target_cb.addItem("采集资源（按游戏当前选中项）", "resource_current")
+        self._world_target_cb.addItem("攻打野蛮人（打野）", "barbarian")
+        self._world_target_cb.addItem("采集：农田（粮食）", "food")
+        self._world_target_cb.addItem("采集：伐木场（木材）", "wood")
+        self._world_target_cb.addItem("采集：采石场（石头）", "stone")
+        self._world_target_cb.addItem("采集：金矿（金币）", "gold")
+        self._world_target_cb.currentIndexChanged.connect(
+            lambda i: self.request_world_target_changed.emit(self._world_target_cb.itemData(i))
+        )
+        tgt_row.addWidget(tgt_lbl)
+        tgt_row.addWidget(self._world_target_cb, 1)
+        gath_lay.addLayout(tgt_row)
+
         self._gath_status_lbl = QLabel()
-        self._gath_status_lbl.setStyleSheet("font-size: 12px;")
+        self._gath_status_lbl.setStyleSheet("font-size: 12px; border: none;")
         gath_lay.addWidget(self._gath_status_lbl)
         for slot_id in ("search_icon", "world_btn"):
             gath_lay.addWidget(self._create_slot_button(slot_id))
