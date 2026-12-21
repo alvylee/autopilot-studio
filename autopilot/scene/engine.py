@@ -512,6 +512,8 @@ class SceneEngine:
                     "SUCCESS",
                     f"[P{rule.priority} · {rule.name}] 识别成功 ({target.label}) -> 点击 ({tx}, {ty})",
                 )
+                if rule.steps:
+                    self._run_sub_steps(rule, screen=screen, ref_res=ref_res)
             else:
                 self._log(
                     "WARN",
@@ -521,22 +523,41 @@ class SceneEngine:
 
         if mode == "steps":
             self._log("SUCCESS", f"[P{rule.priority} · {rule.name}] 识别成功 -> 执行 {len(rule.steps)} 个子步骤")
-            sub_runner = WorkflowRunner(
-                driver=self.driver,
-                base_dir=self.base_dir,
-                callbacks=RunnerCallbacks(
-                    on_log=self.callbacks.on_log,
-                    on_frame=self.callbacks.on_frame,
-                ),
-            )
-            sub_wf = Workflow(name=rule.name, steps=rule.steps)
-            for step in sub_wf.steps:
-                self._check_control()
-                if step.enabled:
-                    sub_runner.run_single_step(step)
+            self._run_sub_steps(rule, screen=screen, ref_res=ref_res)
             return False
 
         return False
+
+    def _run_sub_steps(
+        self,
+        rule: SceneRule,
+        screen: Optional[np.ndarray] = None,
+        ref_res: Optional[list[int]] = None,
+    ) -> None:
+        import copy as _copy
+
+        sub_runner = WorkflowRunner(
+            driver=self.driver,
+            base_dir=self.base_dir,
+            callbacks=RunnerCallbacks(
+                on_log=self.callbacks.on_log,
+                on_frame=self.callbacks.on_frame,
+            ),
+        )
+        for raw_step in rule.steps:
+            self._check_control()
+            if not raw_step.enabled:
+                continue
+            step = _copy.deepcopy(raw_step)
+            if step.type in ("tap", "long_press") and ref_res:
+                sx, sy = self._scale_xy(
+                    int(step.params.get("x", 0)),
+                    int(step.params.get("y", 0)),
+                    screen,
+                    ref_res,
+                )
+                step.params["x"], step.params["y"] = sx, sy
+            sub_runner.run_single_step(step)
 
     def _run_idle_fallback(self, profile: SceneProfile, screen: Optional[np.ndarray] = None) -> None:
         act = profile.idle_fallback_action

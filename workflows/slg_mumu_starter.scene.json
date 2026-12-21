@@ -7,8 +7,8 @@
   "poll_interval_sec": 0.6,
   "max_runtime_sec": 0.0,
   "idle_timeout_sec": 25.0,
-  "idle_fallback_action": "tap_safe_corner",
-  "safe_tap_xy": [24, 24],
+  "idle_fallback_action": "none",
+  "safe_tap_xy": [640, 20],
   "rules": [
     {
       "id": "mumu_verify_pause",
@@ -37,6 +37,47 @@
       "jitter": 0,
       "steps": [],
       "cooldown_sec": 5.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.5
+    },
+    {
+      "id": "mumu_cancel_exit_dialog",
+      "name": "拦截退出游戏弹窗-点击取消",
+      "enabled": true,
+      "priority": 195,
+      "category": "异常/弹窗",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "退出游戏|Quit Game|Exit Game",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [280, 180, 720, 320]
+          }
+        },
+        {
+          "type": "ocr",
+          "negate": false,
+          "params": {
+            "query": "取消|Cancel",
+            "match_mode": "regex",
+            "case_sensitive": false,
+            "min_confidence": 0.45,
+            "roi": [280, 340, 720, 240]
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 1,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 3,
+      "steps": [],
+      "cooldown_sec": 1.0,
       "max_triggers": 0,
       "delay_after_sec": 0.5
     },
@@ -463,7 +504,7 @@
     },
     {
       "id": "mumu_gather_search_confirm",
-      "name": "野外采集-搜索面板点击「搜索/Search」",
+      "name": "野外采集-点击「搜索/Search」并点开中心矿点",
       "enabled": true,
       "priority": 75,
       "category": "野外采集",
@@ -486,10 +527,35 @@
       "click_offset_x": 0,
       "click_offset_y": 0,
       "jitter": 5,
-      "steps": [],
+      "steps": [
+        {
+          "id": "wait_cam_pan",
+          "type": "wait",
+          "name": "等待镜头定位矿点",
+          "enabled": true,
+          "delay_after_sec": 0.0,
+          "params": {
+            "seconds": 1.6,
+            "random_extra_seconds": 0.3
+          }
+        },
+        {
+          "id": "tap_center_node",
+          "type": "tap",
+          "name": "点击屏幕中心打开矿点",
+          "enabled": true,
+          "delay_after_sec": 0.4,
+          "params": {
+            "x": 640,
+            "y": 360,
+            "jitter": 8,
+            "click_count": 1
+          }
+        }
+      ],
       "cooldown_sec": 2.5,
       "max_triggers": 0,
-      "delay_after_sec": 1.2
+      "delay_after_sec": 0.8
     },
     {
       "id": "mumu_world_search_icon",

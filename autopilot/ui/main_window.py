@@ -653,6 +653,17 @@ class MainWindow(QMainWindow):
             self._btn_connect.setText("断开设备")
             self._status_lbl.setText(f"已连接: {info.display_name}")
             self._append_log("SUCCESS", f"成功连接设备: {info.display_name}")
+
+            # Automatically switch from mock-demo profile to real MuMu starter profile on ADB connect
+            if info.driver_type == "adb" and self._scene_path and self._scene_path.name.startswith("demo_"):
+                mumu_tpl = self.base_dir / "workflows" / "slg_mumu_starter.scene.json"
+                if mumu_tpl.is_file():
+                    self._load_scene_file(mumu_tpl)
+                    self._append_log(
+                        "INFO",
+                        "检测到已连接真实模拟器，已自动切换为 MuMu 专用方案【slg_mumu_starter.scene.json】（已关闭按返回键兜底）。",
+                    )
+
             self._refresh_screen_once()
         except Exception as exc:
             self._append_log("ERROR", f"连接设备失败: {exc}")
