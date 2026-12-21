@@ -323,6 +323,36 @@
       "delay_after_sec": 0.9
     },
     {
+      "id": "mumu_upgrade_circle_icon",
+      "name": "建筑升级-点击建筑底部圆形升级图标",
+      "enabled": true,
+      "priority": 112,
+      "category": "建筑升级",
+      "match_logic": "all",
+      "conditions": [
+        {
+          "type": "image",
+          "negate": false,
+          "params": {
+            "template_path": "assets/templates/mumu_upgrade_icon.png",
+            "threshold": 0.80,
+            "roi": [180, 320, 920, 380],
+            "grayscale": false,
+            "multi_scale": true
+          }
+        }
+      ],
+      "action_mode": "click_matched",
+      "click_condition_index": 0,
+      "click_offset_x": 0,
+      "click_offset_y": 0,
+      "jitter": 4,
+      "steps": [],
+      "cooldown_sec": 2.0,
+      "max_triggers": 0,
+      "delay_after_sec": 0.8
+    },
+    {
       "id": "mumu_alliance_help",
       "name": "建筑升级-点击联盟帮助小手图标",
       "enabled": true,

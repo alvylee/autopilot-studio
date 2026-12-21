@@ -53,6 +53,7 @@ from autopilot.models import DeviceInfo, MatchResult, Rect, UIElement
 from autopilot.scene import FeatureCondition, SceneEngine, SceneProfile, SceneRule
 from autopilot.ui.scene_editor import SceneRuleEditorWidget
 from autopilot.ui.screen_canvas import ScreenCanvas
+from autopilot.ui.simple_panel import SimpleModePanel
 from autopilot.ui.step_editor import StepEditorWidget
 from autopilot.ui.worker import SceneWorker, WorkflowWorker
 from autopilot.vision.matcher import save_image_unicode
@@ -76,6 +77,9 @@ class MainWindow(QMainWindow):
         self._devices: list[DeviceInfo] = []
         self._driver: Optional[DeviceDriver] = None
         self._custom_adb_path: Optional[str] = None
+        self._is_simple_ui: bool = True
+        self._pending_guided_slot: Optional[tuple[str, str]] = None  # (slot_id, rel_path)
+        self._pending_teach_button: bool = False
 
         # Mode 1: Game Scene State Machine
         self._scene_profile = SceneProfile(name="SLG 挂机状态机")
@@ -99,10 +103,10 @@ class MainWindow(QMainWindow):
 
         self._refresh_device_list(scan_emulators=False)
 
-        # Load default SLG Full Scene Profile (fallback to idle profile) & RPG Demo Workflow
-        default_scene = self.base_dir / "workflows" / "demo_slg_full.scene.json"
+        # Load MuMu starter template & demo workflow by default
+        default_scene = self.base_dir / "workflows" / "slg_mumu_starter.scene.json"
         if not default_scene.is_file():
-            default_scene = self.base_dir / "workflows" / "demo_slg_idle.scene.json"
+            default_scene = self.base_dir / "workflows" / "demo_slg_full.scene.json"
         default_wf = self.base_dir / "workflows" / "demo_daily_quest.json"
 
         if initial_file and initial_file.is_file():
@@ -119,9 +123,15 @@ class MainWindow(QMainWindow):
                 except Exception as exc:
                     self._append_log("WARN", f"加载默认顺序流程失败: {exc}")
 
-        # Auto-connect first built-in demo simulator on launch
-        if self._devices and self._devices[0].driver_type in ("mock_slg_full", "mock_slg", "mock"):
+        # Auto-connect first built-in demo simulator on launch (unless an ADB emulator is already online)
+        first_adb = next((i for i, d in enumerate(self._devices) if d.driver_type == "adb"), -1)
+        if first_adb >= 0:
+            self._device_combo.setCurrentIndex(first_adb)
             self._connect_selected_device()
+        elif self._devices and self._devices[0].driver_type in ("mock_slg_full", "mock_slg", "mock"):
+            self._connect_selected_device()
+
+        self._apply_ui_mode(simple=True)
 
     def _is_scene_mode(self) -> bool:
         return self._left_tabs.currentIndex() == self.TAB_SCENE
@@ -135,62 +145,78 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         self.addToolBar(tb)
 
-        tb.addWidget(QLabel(" 目标设备: "))
+        self._simple_title_lbl = QLabel(f"  {__app_name__} · 极简挂机助手（MuMu 模拟器）")
+        self._simple_title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
+        self._act_simple_title = tb.addWidget(self._simple_title_lbl)
+
+        # Pro-mode toolbar widgets (hidden in Simple Mode to keep UI clutter-free)
+        self._pro_toolbar_actions = []
+        self._pro_toolbar_actions.append(tb.addWidget(QLabel(" 目标设备: ")))
         self._device_combo = QComboBox()
-        self._device_combo.setMinimumWidth(310)
-        tb.addWidget(self._device_combo)
+        self._device_combo.setMinimumWidth(290)
+        self._pro_toolbar_actions.append(tb.addWidget(self._device_combo))
 
         btn_scan = QPushButton("扫描模拟器")
         btn_scan.setToolTip("自动查找 MuMu/雷电/夜神/逍遥/蓝叠的 adb.exe 与端口并连接")
         btn_scan.clicked.connect(lambda: self._refresh_device_list(scan_emulators=True))
-        tb.addWidget(btn_scan)
+        self._pro_toolbar_actions.append(tb.addWidget(btn_scan))
 
         btn_manual_adb = QPushButton("手动连ADB")
         btn_manual_adb.setToolTip("手动输入模拟器 ADB 端口（如 16384）或指定 adb.exe 路径")
         btn_manual_adb.clicked.connect(self._manual_connect_adb_dialog)
-        tb.addWidget(btn_manual_adb)
+        self._pro_toolbar_actions.append(tb.addWidget(btn_manual_adb))
 
         btn_refresh_dev = QPushButton("刷新列表")
         btn_refresh_dev.clicked.connect(lambda: self._refresh_device_list(scan_emulators=False))
-        tb.addWidget(btn_refresh_dev)
+        self._pro_toolbar_actions.append(tb.addWidget(btn_refresh_dev))
 
         self._btn_connect = QPushButton("连接设备")
         self._btn_connect.setObjectName("primaryBtn")
         self._btn_connect.clicked.connect(self._toggle_connect)
-        tb.addWidget(self._btn_connect)
+        self._pro_toolbar_actions.append(tb.addWidget(self._btn_connect))
 
-        tb.addSeparator()
+        self._pro_toolbar_actions.append(tb.addSeparator())
 
         btn_new = QPushButton("新建")
         btn_new.clicked.connect(self._on_new_clicked)
-        tb.addWidget(btn_new)
+        self._pro_toolbar_actions.append(tb.addWidget(btn_new))
 
         btn_open = QPushButton("打开方案")
         btn_open.clicked.connect(self._on_open_clicked)
-        tb.addWidget(btn_open)
+        self._pro_toolbar_actions.append(tb.addWidget(btn_open))
 
         btn_save = QPushButton("保存方案")
         btn_save.clicked.connect(self._on_save_clicked)
-        tb.addWidget(btn_save)
+        self._pro_toolbar_actions.append(tb.addWidget(btn_save))
 
-        tb.addSeparator()
+        self._pro_toolbar_actions.append(tb.addSeparator())
 
         self._btn_run = QPushButton("▶ 启动挂机")
         self._btn_run.setObjectName("successBtn")
         self._btn_run.clicked.connect(self._start_active_mode)
-        tb.addWidget(self._btn_run)
+        self._pro_toolbar_actions.append(tb.addWidget(self._btn_run))
 
         self._btn_pause = QPushButton("⏸ 暂停")
         self._btn_pause.setObjectName("warnBtn")
         self._btn_pause.setEnabled(False)
         self._btn_pause.clicked.connect(self._toggle_pause)
-        tb.addWidget(self._btn_pause)
+        self._pro_toolbar_actions.append(tb.addWidget(self._btn_pause))
 
         self._btn_stop = QPushButton("⏹ 停止")
         self._btn_stop.setObjectName("dangerBtn")
         self._btn_stop.setEnabled(False)
         self._btn_stop.clicked.connect(self._stop_execution)
-        tb.addWidget(self._btn_stop)
+        self._pro_toolbar_actions.append(tb.addWidget(self._btn_stop))
+
+        # Right-aligned spacer + Simple/Pro mode toggle
+        spacer = QWidget()
+        spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy().Preferred)
+        tb.addWidget(spacer)
+
+        self._btn_mode_switch = QPushButton("切换到专业模式")
+        self._btn_mode_switch.setToolTip("在【极简3步挂机】和【专业规则编辑器】之间切换")
+        self._btn_mode_switch.clicked.connect(lambda: self._apply_ui_mode(simple=not self._is_simple_ui))
+        tb.addWidget(self._btn_mode_switch)
 
     def _build_central_ui(self) -> None:
         root = QWidget()
@@ -202,15 +228,32 @@ class MainWindow(QMainWindow):
         v_split = QSplitter(Qt.Orientation.Vertical)
         root_layout.addWidget(v_split, 1)
 
-        h_split = QSplitter(Qt.Orientation.Horizontal)
-        h_split.addWidget(self._build_left_tabs())
-        h_split.addWidget(self._build_center_screen_panel())
-        h_split.addWidget(self._build_right_inspector_stack())
-        h_split.setSizes([380, 700, 390])
+        self._h_split = QSplitter(Qt.Orientation.Horizontal)
 
-        v_split.addWidget(h_split)
+        # Left stack: Index 0 = SimpleModePanel, Index 1 = Pro tabs
+        self._left_stack = QStackedWidget()
+        self._simple_panel = SimpleModePanel(self.base_dir)
+        self._simple_panel.request_quick_connect_mumu.connect(self._quick_connect_mumu)
+        self._simple_panel.request_manual_adb.connect(self._manual_connect_adb_dialog)
+        self._simple_panel.request_connect_demo.connect(self._quick_connect_demo)
+        self._simple_panel.request_module_toggle.connect(self._toggle_scene_category)
+        self._simple_panel.request_guided_crop.connect(self._start_guided_crop)
+        self._simple_panel.request_teach_button.connect(self._start_teach_button)
+        self._simple_panel.request_start_stop.connect(self._on_simple_start_stop)
+        self._simple_panel.request_pause.connect(self._toggle_pause)
+
+        self._left_stack.addWidget(self._simple_panel)
+        self._left_stack.addWidget(self._build_left_tabs())
+
+        self._right_panel_container = self._build_right_inspector_stack()
+        self._h_split.addWidget(self._left_stack)
+        self._h_split.addWidget(self._build_center_screen_panel())
+        self._h_split.addWidget(self._right_panel_container)
+        self._h_split.setSizes([410, 990, 0])
+
+        v_split.addWidget(self._h_split)
         v_split.addWidget(self._build_bottom_log_panel())
-        v_split.setSizes([650, 175])
+        v_split.setSizes([690, 145])
 
     def _build_left_tabs(self) -> QWidget:
         self._left_tabs = QTabWidget()
@@ -411,6 +454,7 @@ class MainWindow(QMainWindow):
             ("pick_color", "多点取色", "依次点击基准点与偏移点生成多点找色"),
             ("inspect_ui", "ADB控件", "加载 Android 控件树并在画面上可视化拾取"),
         ]
+        self._pro_screen_buttons: list[QPushButton] = []
         for mode_id, title, tip in modes:
             btn = QPushButton(title)
             btn.setCheckable(True)
@@ -419,6 +463,8 @@ class MainWindow(QMainWindow):
             self._mode_group.addButton(btn)
             self._mode_buttons[mode_id] = btn
             bar.addWidget(btn)
+            if mode_id != "browse":
+                self._pro_screen_buttons.append(btn)
         self._mode_buttons["browse"].setChecked(True)
 
         bar.addStretch(1)
@@ -426,6 +472,7 @@ class MainWindow(QMainWindow):
         btn_ocr_all = QPushButton("全屏 OCR")
         btn_ocr_all.clicked.connect(self._run_fullscreen_ocr_preview)
         bar.addWidget(btn_ocr_all)
+        self._pro_screen_buttons.append(btn_ocr_all)
 
         btn_cap = QPushButton("刷新画面")
         btn_cap.clicked.connect(self._refresh_screen_once)
@@ -435,6 +482,23 @@ class MainWindow(QMainWindow):
         self._auto_refresh_cb.toggled.connect(self._on_auto_refresh_toggled)
         bar.addWidget(self._auto_refresh_cb)
         layout.addLayout(bar)
+
+        # Guided crop banner (shown prominently during 1-click guided cropping / teach-a-button)
+        self._guide_banner = QFrame()
+        self._guide_banner.setStyleSheet(
+            "QFrame { background-color: #1E3A8A; border: 1px solid #60A5FA; border-radius: 6px; }"
+        )
+        gb_lay = QHBoxLayout(self._guide_banner)
+        gb_lay.setContentsMargins(10, 6, 10, 6)
+        self._guide_banner_lbl = QLabel("")
+        self._guide_banner_lbl.setWordWrap(True)
+        self._guide_banner_lbl.setStyleSheet("color: #FFFFFF; font-weight: 700; font-size: 13px; border: none;")
+        btn_cancel_guide = QPushButton("取消框选")
+        btn_cancel_guide.clicked.connect(self._cancel_guided_crop)
+        gb_lay.addWidget(self._guide_banner_lbl, 1)
+        gb_lay.addWidget(btn_cancel_guide)
+        self._guide_banner.setVisible(False)
+        layout.addWidget(self._guide_banner)
 
         self._canvas = ScreenCanvas()
         self._canvas.live_tap_requested.connect(self._on_canvas_live_tap)
@@ -528,6 +592,97 @@ class MainWindow(QMainWindow):
     def _on_mode_tab_changed(self, index: int) -> None:
         self._right_stack.setCurrentIndex(index)
         self._btn_run.setText("▶ 启动挂机" if index == self.TAB_SCENE else "▶ 运行流程")
+
+    # =========================================================================
+    # Simple Mode (3-Step Guided Wizard) Handlers
+    # =========================================================================
+
+    def _apply_ui_mode(self, simple: bool) -> None:
+        self._is_simple_ui = simple
+        self._act_simple_title.setVisible(simple)
+        for act in self._pro_toolbar_actions:
+            act.setVisible(not simple)
+        for btn in self._pro_screen_buttons:
+            btn.setVisible(not simple)
+
+        if simple:
+            self._left_tabs.setCurrentIndex(self.TAB_SCENE)
+            self._left_stack.setCurrentIndex(0)
+            self._right_panel_container.setVisible(False)
+            self._btn_mode_switch.setText("切换到专业模式")
+            self._h_split.setSizes([410, 1020, 0])
+            self._simple_panel.refresh_template_statuses()
+        else:
+            self._left_stack.setCurrentIndex(1)
+            self._right_panel_container.setVisible(True)
+            self._btn_mode_switch.setText("返回极简模式")
+            self._h_split.setSizes([380, 700, 390])
+
+    def _quick_connect_mumu(self) -> None:
+        """One-click: scan MuMu emulator, connect via ADB, load MuMu starter profile, and show live screen."""
+        self._refresh_device_list(scan_emulators=True)
+        first_adb = next((i for i, d in enumerate(self._devices) if d.driver_type == "adb"), -1)
+        if first_adb < 0:
+            self._simple_panel.set_live_hint(
+                "未自动检测到 MuMu，请确认 MuMu 已启动并开启 ADB 调试，或点上方【手动填端口 / 选 adb】。",
+                color="#FBBF24",
+            )
+            return
+
+        self._device_combo.setCurrentIndex(first_adb)
+        self._connect_selected_device()
+        mumu_tpl = self.base_dir / "workflows" / "slg_mumu_starter.scene.json"
+        if mumu_tpl.is_file() and (self._scene_path is None or self._scene_path.name.startswith("demo_")):
+            self._load_scene_file(mumu_tpl)
+        self._simple_panel.refresh_template_statuses()
+        self._simple_panel.set_live_hint("MuMu 已连接！右侧即为实时游戏画面，可先框选缺失图标再启动。", color="#34D399")
+
+    def _quick_connect_demo(self) -> None:
+        """One-click: connect built-in SLG full simulator & demo profile for quick preview."""
+        demo_idx = next((i for i, d in enumerate(self._devices) if d.driver_type == "mock_slg_full"), 0)
+        self._device_combo.setCurrentIndex(demo_idx)
+        self._connect_selected_device()
+        demo_wf = self.base_dir / "workflows" / "demo_slg_full.scene.json"
+        if demo_wf.is_file():
+            self._load_scene_file(demo_wf)
+        self._simple_panel.set_live_hint("已切到内置演示模拟器，点绿色【开始自动挂机】即可体验全自动演示！", color="#93C5FD")
+
+    def _start_guided_crop(self, slot_id: str, rel_path: str, prompt_text: str) -> None:
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.information(self, "请先连接模拟器", "请先点击【一键连接 MuMu 模拟器】，画面出现后再框选图标。")
+            return
+        self._refresh_screen_once()
+        self._pending_guided_slot = (slot_id, rel_path)
+        self._pending_teach_button = False
+        self._guide_banner_lbl.setText(f"👉 {prompt_text}")
+        self._guide_banner.setVisible(True)
+        self._set_canvas_mode("crop_template")
+
+    def _start_teach_button(self) -> None:
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.information(self, "请先连接模拟器", "请先连接模拟器，再框选你想让软件点击的按钮。")
+            return
+        self._refresh_screen_once()
+        self._pending_guided_slot = None
+        self._pending_teach_button = True
+        self._guide_banner_lbl.setText(
+            "👉 请在下方游戏画面上，按住鼠标左键把【想让软件点击的按钮】框出来并松手，软件会立刻学会！"
+        )
+        self._guide_banner.setVisible(True)
+        self._set_canvas_mode("crop_template")
+
+    def _cancel_guided_crop(self) -> None:
+        self._pending_guided_slot = None
+        self._pending_teach_button = False
+        self._guide_banner.setVisible(False)
+        self._set_canvas_mode("browse")
+
+    def _on_simple_start_stop(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._stop_execution()
+        else:
+            self._left_tabs.setCurrentIndex(self.TAB_SCENE)
+            self._start_active_mode()
 
     # =========================================================================
     # Device Management
@@ -652,6 +807,7 @@ class MainWindow(QMainWindow):
             self._driver = driver
             self._btn_connect.setText("断开设备")
             self._status_lbl.setText(f"已连接: {info.display_name}")
+            self._simple_panel.set_connection_state(True, info.display_name)
             self._append_log("SUCCESS", f"成功连接设备: {info.display_name}")
 
             # Automatically switch from mock-demo profile to real MuMu starter profile on ADB connect
@@ -680,6 +836,7 @@ class MainWindow(QMainWindow):
             self._driver = None
         self._btn_connect.setText("连接设备")
         self._status_lbl.setText("未连接设备")
+        self._simple_panel.set_connection_state(False)
 
     def _refresh_screen_once(self) -> None:
         if self._driver is None or not self._driver.is_connected:
@@ -767,6 +924,60 @@ class MainWindow(QMainWindow):
         self._set_canvas_mode("browse")
 
     def _on_canvas_template_cropped(self, crop_bgr: np.ndarray, rect: Rect) -> None:
+        # 1. Guided slot crop in Simple Mode (zero dialog, auto-save, instant green verify!)
+        if self._pending_guided_slot is not None:
+            _slot_id, rel_path_str = self._pending_guided_slot
+            self._pending_guided_slot = None
+            self._guide_banner.setVisible(False)
+            save_image_unicode(self.base_dir / rel_path_str, crop_bgr)
+            self._simple_panel.refresh_template_statuses()
+            self._rebuild_scene_tree()
+            # Highlight the cropped area on screen immediately as confirmation
+            self._canvas.set_matches([MatchResult(found=True, rect=rect, confidence=1.0, label="已学会!")])
+            self._simple_panel.set_live_hint("✓ 图标已自动保存并识别就绪！可以直接点下方绿色按钮启动挂机。", color="#34D399")
+            self._append_log("SUCCESS", f"引导框选完成，已自动保存模板: {rel_path_str} ({rect.w}x{rect.h})")
+            self._set_canvas_mode("browse")
+            return
+
+        # 2. Teach-a-button ("哪儿卡住框哪儿"): auto-create rule + save template + save profile!
+        if self._pending_teach_button:
+            self._pending_teach_button = False
+            self._guide_banner.setVisible(False)
+            ts = int(time.time())
+            rel_path = Path("assets") / "templates" / f"custom_btn_{ts}.png"
+            save_image_unicode(self.base_dir / rel_path, crop_bgr)
+            custom_count = len([r for r in self._scene_profile.rules if r.id.startswith("custom_taught_")]) + 1
+            new_rule = SceneRule(
+                id=f"custom_taught_{ts}",
+                name=f"自定义按钮 #{custom_count}",
+                priority=125,
+                category="通用导航",
+                action_mode="click_matched",
+                cooldown_sec=2.0,
+                delay_after_sec=0.8,
+                conditions=[
+                    FeatureCondition.create(
+                        "image",
+                        template_path=rel_path.as_posix(),
+                        threshold=0.82,
+                        multi_scale=True,
+                    )
+                ],
+            )
+            self._scene_profile.rules.append(new_rule)
+            if self._scene_path is not None:
+                self._scene_profile.save_json(self._scene_path)
+            self._rebuild_scene_tree(select_rule_id=new_rule.id)
+            self._canvas.set_matches([MatchResult(found=True, rect=rect, confidence=1.0, label=new_rule.name)])
+            self._simple_panel.set_live_hint(
+                f"✓ 已学会【{new_rule.name}】并自动保存！以后看到这个按钮就会自动点击。",
+                color="#34D399",
+            )
+            self._append_log("SUCCESS", f"已学会新按钮并保存规则: {new_rule.name} ({rel_path.as_posix()})")
+            self._set_canvas_mode("browse")
+            return
+
+        # 3. Standard Pro Mode crop
         default_name = f"tpl_{int(time.time())}"
         name, ok = QInputDialog.getText(
             self,
@@ -787,6 +998,7 @@ class MainWindow(QMainWindow):
             self._scene_editor.apply_cropped_template(rel_path.as_posix())
         else:
             self._step_editor.apply_cropped_template(rel_path.as_posix())
+        self._simple_panel.refresh_template_statuses()
         self._append_log("SUCCESS", f"模板已保存到 {rel_path.as_posix()} ({rect.w}x{rect.h})")
         self._set_canvas_mode("browse")
 
@@ -883,12 +1095,20 @@ class MainWindow(QMainWindow):
             self._rule_items[rule.id] = item
 
         # Sync module checkboxes with current profile rules
+        cat_states: dict[str, bool] = {}
         for mod_name, cb in self._module_checks.items():
             mod_rules = [r for r in self._scene_profile.rules if r.category == mod_name]
             if mod_rules:
+                is_on = any(r.enabled for r in mod_rules)
+                cat_states[mod_name] = is_on
                 cb.blockSignals(True)
-                cb.setChecked(any(r.enabled for r in mod_rules))
+                cb.setChecked(is_on)
                 cb.blockSignals(False)
+        self._simple_panel.sync_module_checkboxes(cat_states)
+        self._simple_panel.set_taught_count(
+            len([r for r in self._scene_profile.rules if r.id.startswith("custom_taught_")])
+        )
+        self._simple_panel.refresh_template_statuses()
 
         if select_rule_id and select_rule_id in self._rule_items:
             self._scene_tree.setCurrentItem(self._rule_items[select_rule_id])
@@ -1302,6 +1522,7 @@ class MainWindow(QMainWindow):
         self._btn_pause.setEnabled(running)
         self._btn_pause.setText("⏸ 暂停")
         self._btn_stop.setEnabled(running)
+        self._simple_panel.set_running_state(running, paused=False)
 
     def _toggle_pause(self) -> None:
         if self._worker is None or not self._worker.isRunning():
@@ -1314,9 +1535,11 @@ class MainWindow(QMainWindow):
         if paused:
             self._worker.resume()
             self._btn_pause.setText("⏸ 暂停")
+            self._simple_panel.set_running_state(True, paused=False)
         else:
             self._worker.pause()
             self._btn_pause.setText("▶ 继续")
+            self._simple_panel.set_running_state(True, paused=True)
 
     def _stop_execution(self) -> None:
         if self._worker is not None and self._worker.isRunning():
