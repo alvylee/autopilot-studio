@@ -20,55 +20,43 @@
    - **ADB 控件树定位**：支持按 `text`、`resource-id`、`content-desc`、`class` 精准定位 Android 控件。
 
 3. **可视化桌面工作台**
-   - **交互式实时画面**：支持直接点击操作设备、拖拽框选截图保存为模板、点击取坐标、划定 ROI、多点取色器、ADB 控件树可视化叠加框选。
-   - **嵌套流程编排**：支持 14 种步骤，含 `循环块 (Loop)` 与 `条件判断 (If / Then / Else)`，支持随机防检测点击偏移、单步执行、实时匹配预览高亮、暂停/继续/立即停止。
+   - **极简模式 — 万国觉醒 · 一键任务中心（默认启动，零截图开箱即用）**：参考 MIT 开源 RoK 任务循环架构，结合 1280×720 固定 HUD 比例自适应坐标与中英文离线 OCR，直接勾选「自动野外采集资源（支持粮/木/石/金轮采与降级搜索）」「自动攻打野蛮人」「自动建筑升级（含前置跳转与队列避让）」「自动领取任务与每日 5 个活跃宝箱」「自动联盟帮助」「自动过新手教程」，连接 MuMu 即可循环执行，同时内置可选示范录制。
+   - **安全守护常驻**：遇到人机验证弹窗立即响铃暂停等待人工接管（不绕过验证码），自动拦截误触的「退出游戏」弹窗并点击取消。
+   - **专业模式 — 交互式实时画面与规则编辑器**：支持直接点击操作设备、拖拽框选截图保存为模板、点击取坐标、划定 ROI、多点取色器、ADB 控件树可视化叠加框选，以及界面状态机与 14 种步骤顺序流程编排。
    - **CLI 静默运行模式**：编排好的 `.json` 流程可直接通过命令行定时运行。
 
 ---
 
 ## 快速开始（Windows）
 
-### 1. 安装依赖
+### 1. 一键安装并启动（推荐）
 
-要求 Python 3.10+：
+双击运行项目根目录下的 `scripts\run_windows.bat`（自动创建虚拟环境、使用国内镜像安装依赖并启动界面），或在 PowerShell 中手动安装：
 
 ```powershell
-cd autopilot_studio
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-### 2. 启动图形界面
-
-```powershell
 python main.py
 ```
 
-工作台内置**两种自动化模式**（左侧标签页自由切换）：
-- **界面状态机模式（手游 / SLG 挂机推荐）**：
-  - 支持按模块一键启停 **`新手教程` / `建筑升级` / `野外采集` / `异常/弹窗`**，以及遇到验证弹窗时自动触发 **「暂停并提醒人工接管」**。
-  - 默认加载 `workflows/demo_slg_full.scene.json` 并连接 **内置 SLG 全流程模拟器**，点击 **▶ 启动挂机** 即可体验「过新手教程 → 主城建筑升级 + 联盟帮助 → 世界地图搜索采集」完整演示。
-  - 内置面向真实 **MuMu 模拟器（1280×720）** 的通用 SLG 模板 `workflows/slg_mumu_starter.scene.json`：打开方案后，OCR 规则可直接生效，带黄色 **`待截图`** 标签的图标规则只需在画面上框选对应按钮截图即可启用。
-- **顺序流程模式**：适合固定步骤脚本，内置 `workflows/demo_daily_quest.json` 演示流程。
+### 2. 三步上手（MuMu 12 + 万国觉醒，零截图）
 
-### 3. 连接真实安卓模拟器（以 MuMu 12 为例）
+1. **第 1 步（连接模拟器）**：在 MuMu 12 中建议将分辨率设为 **1280×720** 并开启 **ADB 调试**（默认端口 `16384`，支持自动识别正在运行的 MuMu 进程及 `MuMuManager.exe` 端口），点击左侧蓝色 **一键连接 MuMu 模拟器**。
+2. **第 2 步（勾选自动任务）**：直接勾选需要运行的任务（采集资源/攻打野蛮人/建筑升级/领取任务与每日宝箱/联盟帮助/新手教程）并设置队数与轮间休息分钟数。
+3. **第 3 步（开始全自动挂机）**：点击底部绿色 **▶ 第 3 步：开始全自动挂机** 即可循环执行。如需微调底层规则或顺序流程，可点击右上角 **切换到专业模式**。
 
-1. 在 MuMu 模拟器设置中将分辨率设为 **1280×720（推荐）**，并开启 **ADB 调试**（MuMu 12 默认端口 `16384`，多开递增 +32；也支持雷电 `5555`、夜神 `62001`、逍遥 `21503`、蓝叠）。
-2. 在 AutoPilot Studio 顶部点击 **扫描模拟器** → 下拉选择发现的 MuMu 实例 → 点击 **连接设备**。
-3. 点击 **打开方案** → 选择 `workflows/slg_mumu_starter.scene.json` → 逐个选中标有 `待截图` 的规则，点击右侧 **屏幕框选截图** 裁切游戏内图标，最后点 **▶ 启动挂机**。
-
-### 4. 命令行静默运行
+### 3. 命令行静默运行
 
 ```powershell
 # 运行 SLG 全流程演示（教程 -> 升级 -> 采集）
 python main.py --cli --device mock_slg_full --workflow workflows/demo_slg_full.scene.json
 
-# 自动连接首个在线 MuMu 模拟器运行自定义状态机方案
+# 自动连接首个在线 MuMu 模拟器运行状态机方案
 python main.py --cli --device auto --workflow workflows/slg_mumu_starter.scene.json
 ```
 
-### 5. 打包为 Windows 独立 `.exe`
+### 4. 打包为 Windows 独立 `.exe`
 
 双击运行 `scripts/build_windows.bat`，打包产物将输出到 `dist/AutoPilotStudio/AutoPilotStudio.exe`。
 
@@ -80,14 +68,17 @@ python main.py --cli --device auto --workflow workflows/slg_mumu_starter.scene.j
 autopilot_studio/
 ├── main.py                      # GUI 与 CLI 双模式入口
 ├── requirements.txt             # Python 依赖列表
+├── scripts/run_windows.bat      # Windows 一键安装依赖并启动脚本
 ├── scripts/build_windows.bat    # Windows 一键 PyInstaller 打包脚本
-├── assets/templates/            # 框选保存的模板截图目录
-├── workflows/                   # JSON 自动化流程目录（含内置演示流程）
+├── assets/templates/            # 模板截图目录
+├── workflows/                   # JSON 状态机与顺序流程目录
 ├── autopilot/
 │   ├── models.py                # 通用数据结构 (Rect, MatchResult, ColorPoint, UIElement)
-│   ├── drivers/                 # 设备驱动 (ADBDriver, PCWindowDriver, MockDriver)
-│   ├── vision/                  # 识别引擎 (matcher, color, ocr, ui_tree)
-│   ├── workflow/                # 流程模型与执行引擎 (schema, runner)
-│   └── ui/                      # PySide6 桌面界面 (main_window, screen_canvas, step_editor)
+│   ├── rok/                     # 万国觉醒零截图高层任务调度引擎 (RoKTaskBot, RoKConfig)
+│   ├── drivers/                 # 设备驱动 (ADBDriver, PCWindowDriver, MockSLGFullDriver)
+│   ├── vision/                  # 识别引擎 (matcher, color, ocr, ui_tree, tutorial)
+│   ├── scene/                   # 游戏界面状态机引擎 (SceneProfile, SceneEngine)
+│   ├── workflow/                # 顺序流程与示范录制引擎 (schema, runner, recorder)
+│   └── ui/                      # PySide6 桌面界面 (main_window, simple_panel, screen_canvas)
 └── tests/                       # 单元测试与 GUI 渲染冒烟测试
 ```

@@ -50,12 +50,13 @@ from autopilot.drivers import (
     PCWindowDriver,
 )
 from autopilot.models import DeviceInfo, MatchResult, Rect, UIElement
+from autopilot.rok.bot import RoKConfig
 from autopilot.scene import FeatureCondition, SceneEngine, SceneProfile, SceneRule
 from autopilot.ui.scene_editor import SceneRuleEditorWidget
 from autopilot.ui.screen_canvas import ScreenCanvas
 from autopilot.ui.simple_panel import SimpleModePanel
 from autopilot.ui.step_editor import StepEditorWidget
-from autopilot.ui.worker import SceneWorker, WorkflowWorker
+from autopilot.ui.worker import RoKTaskWorker, SceneWorker, WorkflowWorker
 from autopilot.vision.matcher import save_image_unicode
 from autopilot.vision.ocr import get_ocr_engine
 from autopilot.workflow.recorder import SmartActionRecorder
@@ -94,7 +95,7 @@ class MainWindow(QMainWindow):
         self._workflow_path: Optional[Path] = None
         self._step_items: dict[str, QTreeWidgetItem] = {}
 
-        self._worker: Optional[WorkflowWorker | SceneWorker] = None
+        self._worker: Optional[WorkflowWorker | SceneWorker | RoKTaskWorker] = None
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(1000)
@@ -148,7 +149,7 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         self.addToolBar(tb)
 
-        self._simple_title_lbl = QLabel(f"  {__app_name__} · 极简挂机助手（MuMu 模拟器）")
+        self._simple_title_lbl = QLabel(f"  {__app_name__} · 万国觉醒一键任务中心（MuMu 模拟器）")
         self._simple_title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
         self._act_simple_title = tb.addWidget(self._simple_title_lbl)
 
@@ -248,6 +249,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.request_cancel_record.connect(self._cancel_demonstration_recording)
         self._simple_panel.request_run_recorded.connect(self._run_recorded_task)
         self._simple_panel.request_delete_recorded.connect(self._delete_recorded_task)
+        self._simple_panel.request_start_stop_rok.connect(self._on_simple_start_stop_rok)
         self._simple_panel.request_start_stop.connect(self._on_simple_start_stop)
         self._simple_panel.request_pause.connect(self._toggle_pause)
 
@@ -646,7 +648,10 @@ class MainWindow(QMainWindow):
         if mumu_tpl.is_file() and (self._scene_path is None or self._scene_path.name.startswith("demo_")):
             self._load_scene_file(mumu_tpl)
         self._simple_panel.refresh_template_statuses()
-        self._simple_panel.set_live_hint("MuMu 已连接！右侧即为实时游戏画面，可先框选缺失图标再启动。", color="#34D399")
+        self._simple_panel.set_live_hint(
+            "MuMu 已连接！勾选第 2 步任务后直接点绿色按钮即可全自动循环（无需手动截图）。",
+            color="#34D399",
+        )
 
     def _quick_connect_demo(self) -> None:
         """One-click: connect built-in SLG full simulator & demo profile for quick preview."""
@@ -656,7 +661,10 @@ class MainWindow(QMainWindow):
         demo_wf = self.base_dir / "workflows" / "demo_slg_full.scene.json"
         if demo_wf.is_file():
             self._load_scene_file(demo_wf)
-        self._simple_panel.set_live_hint("已切到内置演示模拟器，点绿色【开始自动挂机】即可体验全自动演示！", color="#93C5FD")
+        self._simple_panel.set_live_hint(
+            "已切到内置演示模拟器！点绿色按钮可测试任务调度，或切到【专业模式】体验完整演示。",
+            color="#93C5FD",
+        )
 
     def _start_guided_crop(self, slot_id: str, rel_path: str, prompt_text: str) -> None:
         if self._driver is None or not self._driver.is_connected:
@@ -694,6 +702,28 @@ class MainWindow(QMainWindow):
         else:
             self._left_tabs.setCurrentIndex(self.TAB_SCENE)
             self._start_active_mode()
+
+    def _on_simple_start_stop_rok(self, config: Optional[RoKConfig]) -> None:
+        if config is None or (self._worker is not None and self._worker.isRunning()):
+            self._stop_execution()
+            return
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.warning(self, "未连接模拟器", "请先点击第 1 步【一键连接 MuMu 模拟器】。")
+            return
+        has_task = any(
+            [
+                config.enable_tutorial,
+                config.enable_gather,
+                config.enable_barbarians,
+                config.enable_upgrade,
+                config.enable_quests,
+                config.enable_alliance_help,
+            ]
+        )
+        if not has_task:
+            QMessageBox.information(self, "未勾选任务", "请先在第 2 步至少勾选一项要运行的自动任务。")
+            return
+        self._launch_rok_worker(config)
 
     # =========================================================================
     # Demonstration Recording ("手动做一遍，软件直接学会")
@@ -1269,9 +1299,10 @@ class MainWindow(QMainWindow):
             if rule.category in target_cats:
                 rule.enabled = enabled
                 changed += 1
-        # Keep search target tab & attack/gather rules aligned with selected world target when re-enabling
-        if category == "野外采集" and enabled and hasattr(self, "_simple_panel"):
-            cur_tgt = self._simple_panel._world_target_cb.currentData()
+        # Keep search target tab & attack/gather rules aligned if legacy selector exists
+        world_cb = getattr(self._simple_panel, "_world_target_cb", None) if hasattr(self, "_simple_panel") else None
+        if category == "野外采集" and enabled and world_cb is not None:
+            cur_tgt = world_cb.currentData()
             if cur_tgt:
                 self._apply_world_target(str(cur_tgt))
                 return
@@ -1711,9 +1742,28 @@ class MainWindow(QMainWindow):
         self._set_running_ui(True)
         worker.start()
 
+    def _launch_rok_worker(self, config: RoKConfig) -> None:
+        assert self._driver is not None
+        worker = RoKTaskWorker(driver=self._driver, config=config)
+        worker.log_emitted.connect(self._append_log)
+        worker.task_changed.connect(self._on_rok_task_changed)
+        worker.frame_updated.connect(self._on_worker_frame)
+        worker.state_changed.connect(self._on_worker_state_changed)
+        worker.alert_triggered.connect(self._on_scene_alert_triggered)
+        worker.run_completed.connect(self._on_worker_completed)
+        self._worker = worker
+        self._set_running_ui(True)
+        worker.start()
+
+    def _on_rok_task_changed(self, title: str) -> None:
+        self._status_lbl.setText(f"执行中: {title}")
+        self._simple_panel.set_live_hint(f"当前任务：{title}", color="#34D399")
+
     def _on_scene_alert_triggered(self, rule_name: str, message: str) -> None:
         QApplication.beep()
         self._btn_pause.setText("▶ 继续")
+        self._simple_panel.set_running_state(True, paused=True)
+        self._simple_panel.set_live_hint(f"⚠ {rule_name}：已暂停，人工处理完后请点击【继续】。", color="#FBBF24")
         self._status_lbl.setText(f"需人工处理: {rule_name}")
         QMessageBox.warning(self, f"人工接管提醒 · {rule_name}", message)
 
@@ -1751,7 +1801,7 @@ class MainWindow(QMainWindow):
             return
         paused = (
             self._worker.is_paused
-            if isinstance(self._worker, SceneWorker)
+            if isinstance(self._worker, (SceneWorker, RoKTaskWorker))
             else self._worker.runner.is_paused
         )
         if paused:

@@ -1,4 +1,4 @@
-"""Offscreen PySide6 GUI smoke & visual rendering test for Simple Mode and Pro Mode."""
+"""Offscreen PySide6 GUI smoke & visual rendering test for Simple Mode (RoK Task Center) and Pro Mode."""
 
 from __future__ import annotations
 
@@ -25,36 +25,26 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     win.show()
     app.processEvents()
 
-    # Launches in beginner-friendly Simple Mode by default
+    # Launches in zero-screenshot RoK Task Center Simple Mode by default
     assert win._is_simple_ui is True
     assert win._driver is not None and win._driver.is_connected
     assert win._canvas.current_frame() is not None
     assert not win._right_panel_container.isVisible()
 
-    # Guided crop mode activates banner cleanly and cancels cleanly
-    win._start_guided_crop("search_icon", "assets/templates/mumu_search_icon.png", "框选放大镜")
-    app.processEvents()
-    assert win._guide_banner.isVisible()
-    assert win._canvas.mode == "crop_template"
-    win._cancel_guided_crop()
-    assert not win._guide_banner.isVisible()
-
-    # Toggle module and switch world target between Barbarians and Resources
-    win._toggle_scene_category("新手教程", False)
-    assert all(not r.enabled for r in win._scene_profile.rules if r.category == "新手教程")
-    win._toggle_scene_category("新手教程", True)
-
-    win._apply_world_target("barbarian")
-    by_id = {r.id: r for r in win._scene_profile.rules}
-    assert by_id["mumu_barbarian_attack_btn"].enabled is True
-    assert by_id["mumu_gather_tile_btn"].enabled is False
-    assert by_id["mumu_search_select_target_tab"].enabled is True
-    assert "野蛮人" in by_id["mumu_search_select_target_tab"].conditions[0].params["query"]
-
-    win._apply_world_target("food")
-    assert by_id["mumu_barbarian_attack_btn"].enabled is False
-    assert by_id["mumu_gather_tile_btn"].enabled is True
-    assert "农田" in by_id["mumu_search_select_target_tab"].conditions[0].params["query"]
+    # Verify RoKConfig builder reflects checkboxes and spinboxes accurately
+    win._simple_panel._cb_barb.setChecked(True)
+    win._simple_panel._barb_rounds_spin.setValue(4)
+    win._simple_panel._gather_res_cb.setCurrentIndex(2)  # wood
+    win._simple_panel._gather_rounds_spin.setValue(2)
+    cfg = win._simple_panel.build_rok_config()
+    assert cfg.enable_gather is True
+    assert cfg.gather_resource == "wood"
+    assert cfg.gather_rounds == 2
+    assert cfg.enable_barbarians is True
+    assert cfg.barbarian_rounds == 4
+    assert cfg.enable_upgrade is True
+    assert cfg.enable_quests is True
+    assert cfg.enable_alliance_help is True
 
     # Smoke-test demonstration recording mode start -> record tap -> undo -> cancel
     win._start_demonstration_recording()
@@ -73,10 +63,18 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert win.grab().save(str(simple_shot))
     assert simple_shot.stat().st_size > 10_000
 
-    # Switch to Pro Mode and verify both tabs + uncaptured template badges work
+    # Switch to Pro Mode and verify scene category toggle & both tabs still work cleanly
     win._apply_ui_mode(simple=False)
     app.processEvents()
     assert win._right_panel_container.isVisible()
+
+    win._toggle_scene_category("新手教程", False)
+    assert all(not r.enabled for r in win._scene_profile.rules if r.category == "新手教程")
+    win._toggle_scene_category("新手教程", True)
+
+    win._toggle_scene_category("野外采集", False)
+    win._toggle_scene_category("野外采集", True)
+
     statuses = [win._scene_tree.topLevelItem(i).text(3) for i in range(win._scene_tree.topLevelItemCount())]
     assert "待截图" in statuses
 

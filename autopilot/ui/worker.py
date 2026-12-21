@@ -121,3 +121,50 @@ class SceneWorker(QThread):
     def stop_execution(self) -> None:
         self.engine.stop()
 
+
+class RoKTaskWorker(QThread):
+    """Runs the zero-screenshot RoKTaskBot high-level scheduler in a background thread."""
+
+    log_emitted = Signal(str, str)
+    task_changed = Signal(str)
+    frame_updated = Signal(object, object)  # np.ndarray, list[MatchResult]
+    state_changed = Signal(str)
+    alert_triggered = Signal(str, str)
+    run_completed = Signal(bool)
+
+    def __init__(self, driver: DeviceDriver, config, max_cycles: int = 0) -> None:
+        super().__init__()
+        from autopilot.rok.bot import RoKCallbacks, RoKTaskBot
+
+        self.driver = driver
+        self.max_cycles = max_cycles
+        callbacks = RoKCallbacks(
+            on_log=lambda lvl, msg: self.log_emitted.emit(lvl, msg),
+            on_task_change=lambda title: self.task_changed.emit(title),
+            on_frame=self._on_frame,
+            on_state_change=lambda st: self.state_changed.emit(st),
+            on_alert=lambda title, msg: self.alert_triggered.emit(title, msg),
+        )
+        self.bot = RoKTaskBot(driver=driver, config=config, callbacks=callbacks)
+
+    def _on_frame(self, frame: np.ndarray, matches: list[MatchResult]) -> None:
+        self.frame_updated.emit(frame.copy(), list(matches))
+
+    def run(self) -> None:
+        ok = self.bot.run(max_cycles=self.max_cycles)
+        self.run_completed.emit(ok)
+
+    def pause(self) -> None:
+        self.bot.pause()
+
+    def resume(self) -> None:
+        self.bot.resume()
+
+    @property
+    def is_paused(self) -> bool:
+        return self.bot.is_paused
+
+    def stop_execution(self) -> None:
+        self.bot.stop()
+
+
