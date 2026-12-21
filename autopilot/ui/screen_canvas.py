@@ -19,6 +19,8 @@ class ScreenCanvas(QWidget):
 
     # Signals emitted to main window / step editor
     live_tap_requested = Signal(int, int)
+    record_tap_requested = Signal(int, int)
+    record_swipe_requested = Signal(int, int, int, int)
     point_picked = Signal(int, int, str)  # x, y, hex_color
     roi_picked = Signal(object)  # Rect
     template_cropped = Signal(object, object)  # np.ndarray (BGR), Rect
@@ -176,8 +178,11 @@ class ScreenCanvas(QWidget):
         self._draw_rect = self._compute_draw_rect()
         painter.drawPixmap(self._draw_rect, self._pixmap)
 
-        # Subtle frame border
-        painter.setPen(QPen(QColor("#334155"), 1))
+        # Frame border (bright red pulsing indicator during demonstration recording)
+        if self._mode == "record":
+            painter.setPen(QPen(QColor("#EF4444"), 3))
+        else:
+            painter.setPen(QPen(QColor("#334155"), 1))
         painter.drawRect(self._draw_rect)
 
         # Draw Android UI hierarchy overlay when in inspect_ui mode
@@ -228,20 +233,26 @@ class ScreenCanvas(QWidget):
             painter.setPen(QColor("#FDE047"))
             painter.drawText(wpt.x() + 9, wpt.y() + 4, f"P{idx}")
 
-        # Draw active drag selection rectangle
+        # Draw active drag selection rectangle or swipe line in record mode
         if self._dragging and self._drag_start_img and self._drag_curr_img:
-            x1 = min(self._drag_start_img[0], self._drag_curr_img[0])
-            y1 = min(self._drag_start_img[1], self._drag_curr_img[1])
-            x2 = max(self._drag_start_img[0], self._drag_curr_img[0])
-            y2 = max(self._drag_start_img[1], self._drag_curr_img[1])
-            sel_rect = Rect.from_bounds(x1, y1, x2, y2)
-            wr = self._img_to_widget_rect(sel_rect)
-            color = QColor("#F59E0B") if self._mode == "crop_template" else QColor("#60A5FA")
-            painter.setPen(QPen(color, 2, Qt.PenStyle.DashLine))
-            painter.fillRect(wr, QColor(color.red(), color.green(), color.blue(), 40))
-            painter.drawRect(wr)
-            painter.setPen(QColor("#FFFFFF"))
-            painter.drawText(wr.x() + 4, max(16, wr.y() - 5), f"{sel_rect.w}x{sel_rect.h} @ ({x1},{y1})")
+            if self._mode == "record":
+                p1 = self._img_to_widget_pt(*self._drag_start_img)
+                p2 = self._img_to_widget_pt(*self._drag_curr_img)
+                painter.setPen(QPen(QColor("#EF4444"), 3))
+                painter.drawLine(p1, p2)
+            else:
+                x1 = min(self._drag_start_img[0], self._drag_curr_img[0])
+                y1 = min(self._drag_start_img[1], self._drag_curr_img[1])
+                x2 = max(self._drag_start_img[0], self._drag_curr_img[0])
+                y2 = max(self._drag_start_img[1], self._drag_curr_img[1])
+                sel_rect = Rect.from_bounds(x1, y1, x2, y2)
+                wr = self._img_to_widget_rect(sel_rect)
+                color = QColor("#F59E0B") if self._mode == "crop_template" else QColor("#60A5FA")
+                painter.setPen(QPen(color, 2, Qt.PenStyle.DashLine))
+                painter.fillRect(wr, QColor(color.red(), color.green(), color.blue(), 40))
+                painter.drawRect(wr)
+                painter.setPen(QColor("#FFFFFF"))
+                painter.drawText(wr.x() + 4, max(16, wr.y() - 5), f"{sel_rect.w}x{sel_rect.h} @ ({x1},{y1})")
 
     # --- Mouse events ---
 
@@ -282,7 +293,7 @@ class ScreenCanvas(QWidget):
             elem = self._find_smallest_ui_at(ix, iy)
             if elem is not None:
                 self.ui_element_picked.emit(elem)
-        elif self._mode in ("crop_template", "pick_roi"):
+        elif self._mode in ("crop_template", "pick_roi", "record"):
             self._dragging = True
             self._drag_start_img = img_pt
             self._drag_curr_img = img_pt
@@ -296,14 +307,22 @@ class ScreenCanvas(QWidget):
             self.update()
             return
 
-        x1 = min(self._drag_start_img[0], self._drag_curr_img[0])
-        y1 = min(self._drag_start_img[1], self._drag_curr_img[1])
-        x2 = max(self._drag_start_img[0], self._drag_curr_img[0])
-        y2 = max(self._drag_start_img[1], self._drag_curr_img[1])
+        sx, sy = self._drag_start_img
+        ex, ey = self._drag_curr_img
         self._drag_start_img = None
         self._drag_curr_img = None
         self.update()
 
+        if self._mode == "record":
+            dist_sq = (ex - sx) ** 2 + (ey - sy) ** 2
+            if dist_sq < 225:  # < 15px drag counts as a tap
+                self.record_tap_requested.emit(sx, sy)
+            else:
+                self.record_swipe_requested.emit(sx, sy, ex, ey)
+            return
+
+        x1, x2 = min(sx, ex), max(sx, ex)
+        y1, y2 = min(sy, ey), max(sy, ey)
         if (x2 - x1) < 6 or (y2 - y1) < 6:
             return
 

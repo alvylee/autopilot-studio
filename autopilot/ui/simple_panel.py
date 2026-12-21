@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -50,7 +51,7 @@ GUIDED_SLOTS: dict[str, dict[str, str]] = {
 
 
 class SimpleModePanel(QWidget):
-    """Clean 3-step beginner wizard: Connect MuMu -> Pick Features & Guided Crop -> Start."""
+    """Clean beginner wizard: Connect MuMu -> Record Demo OR Pick Features -> Start."""
 
     request_quick_connect_mumu = Signal()
     request_manual_adb = Signal()
@@ -59,6 +60,11 @@ class SimpleModePanel(QWidget):
     request_world_target_changed = Signal(str)  # resource_current | barbarian | food | wood | stone | gold
     request_guided_crop = Signal(str, str, str)  # slot_id, rel_path, prompt_text
     request_teach_button = Signal()
+    request_toggle_record = Signal()  # start or finish+save recording
+    request_undo_record = Signal()
+    request_cancel_record = Signal()
+    request_run_recorded = Signal(str, int)  # file_path, loop_count (0=infinite)
+    request_delete_recorded = Signal(str)  # file_path
     request_start_stop = Signal()
     request_pause = Signal()
 
@@ -66,6 +72,7 @@ class SimpleModePanel(QWidget):
         super().__init__(parent)
         self.base_dir = base_dir
         self._running = False
+        self._recording = False
         self._slot_buttons: dict[str, QPushButton] = {}
         self._module_checks: dict[str, QCheckBox] = {}
 
@@ -86,6 +93,7 @@ class SimpleModePanel(QWidget):
         scroll.setWidget(body)
 
         layout.addWidget(self._build_step1_connect_card())
+        layout.addWidget(self._build_recorder_card())
         layout.addWidget(self._build_step2_features_card())
         layout.addWidget(self._build_teach_card())
 
@@ -93,6 +101,7 @@ class SimpleModePanel(QWidget):
         outer.addWidget(self._build_step3_footer())
 
         self.refresh_template_statuses()
+        self.refresh_recorded_tasks()
 
     # =========================================================================
     # Cards
@@ -145,6 +154,77 @@ class SimpleModePanel(QWidget):
         sub_row.addWidget(btn_manual)
         sub_row.addWidget(btn_demo)
         vbox.addLayout(sub_row)
+        return card
+
+    def _build_recorder_card(self) -> QWidget:
+        card, vbox = self._make_card("最省心", "示范录制（手动做一遍，软件自动学）")
+
+        desc = QLabel(
+            "不想配任何规则？点下方按钮后直接在右边画面完整玩一遍（如打野/采集/升级），软件会自动记住你点的每个文字或图标！"
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #94A3B8; font-size: 12px; border: none;")
+        vbox.addWidget(desc)
+
+        self._btn_record = QPushButton("● 开始示范录制（亲自操作一遍）")
+        self._btn_record.setObjectName("dangerBtn")
+        self._btn_record.setMinimumHeight(36)
+        self._btn_record.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self._btn_record.clicked.connect(lambda: self.request_toggle_record.emit())
+        vbox.addWidget(self._btn_record)
+
+        # Live recording controls (visible only while recording)
+        self._rec_active_box = QWidget()
+        rec_lay = QVBoxLayout(self._rec_active_box)
+        rec_lay.setContentsMargins(0, 0, 0, 0)
+        rec_lay.setSpacing(4)
+
+        self._rec_list = QListWidget()
+        self._rec_list.setFixedHeight(90)
+        rec_lay.addWidget(self._rec_list)
+
+        rec_ctrl = QHBoxLayout()
+        btn_undo = QPushButton("撤销上一步")
+        btn_undo.clicked.connect(lambda: self.request_undo_record.emit())
+        btn_cancel = QPushButton("取消录制")
+        btn_cancel.clicked.connect(lambda: self.request_cancel_record.emit())
+        rec_ctrl.addWidget(btn_undo)
+        rec_ctrl.addWidget(btn_cancel)
+        rec_lay.addLayout(rec_ctrl)
+        self._rec_active_box.setVisible(False)
+        vbox.addWidget(self._rec_active_box)
+
+        # Saved recorded tasks replay section
+        saved_lbl = QLabel("已录制的示范任务：")
+        saved_lbl.setStyleSheet("color: #CBD5E1; font-size: 12px; font-weight: 600; border: none;")
+        vbox.addWidget(saved_lbl)
+
+        self._rec_combo = QComboBox()
+        vbox.addWidget(self._rec_combo)
+
+        play_row = QHBoxLayout()
+        play_row.setSpacing(5)
+        self._rec_loop_cb = QComboBox()
+        self._rec_loop_cb.addItem("无限循环", 0)
+        self._rec_loop_cb.addItem("只跑 1 次", 1)
+        self._rec_loop_cb.addItem("循环 3 次", 3)
+        self._rec_loop_cb.addItem("循环 5 次", 5)
+        self._rec_loop_cb.addItem("循环 10 次", 10)
+        self._rec_loop_cb.setFixedWidth(92)
+
+        self._btn_play_rec = QPushButton("▶ 回放录制")
+        self._btn_play_rec.setObjectName("successBtn")
+        self._btn_play_rec.clicked.connect(self._on_play_recorded_clicked)
+
+        self._btn_del_rec = QPushButton("删")
+        self._btn_del_rec.setFixedWidth(34)
+        self._btn_del_rec.clicked.connect(self._on_delete_recorded_clicked)
+
+        play_row.addWidget(self._rec_loop_cb)
+        play_row.addWidget(self._btn_play_rec, 1)
+        play_row.addWidget(self._btn_del_rec)
+        vbox.addLayout(play_row)
+
         return card
 
     def _build_step2_features_card(self) -> QWidget:
@@ -348,6 +428,57 @@ class SimpleModePanel(QWidget):
 
     def set_taught_count(self, count: int) -> None:
         self._taught_lbl.setText(f"已记住 {count} 个自定义按钮（随方案自动保存）")
+
+    def set_recording_state(self, recording: bool, step_count: int = 0) -> None:
+        self._recording = recording
+        self._rec_active_box.setVisible(recording)
+        if recording:
+            self._btn_record.setText(f"■ 结束录制并保存（已学 {step_count} 步）")
+            self._btn_record.setObjectName("successBtn")
+            self._btn_play_rec.setEnabled(False)
+        else:
+            self._btn_record.setText("● 开始示范录制（亲自操作一遍）")
+            self._btn_record.setObjectName("dangerBtn")
+            self._btn_play_rec.setEnabled(self._rec_combo.count() > 0 and bool(self._rec_combo.currentData()))
+        self._btn_record.style().unpolish(self._btn_record)
+        self._btn_record.style().polish(self._btn_record)
+
+    def update_recorded_steps(self, summaries: list[str]) -> None:
+        self._rec_list.clear()
+        for idx, s in enumerate(summaries, start=1):
+            self._rec_list.addItem(f"{idx}. {s}")
+        self._rec_list.scrollToBottom()
+        if self._recording:
+            self._btn_record.setText(f"■ 结束录制并保存（已学 {len(summaries)} 步）")
+
+    def refresh_recorded_tasks(self, select_path: Optional[str] = None) -> None:
+        rec_dir = self.base_dir / "workflows" / "recorded"
+        self._rec_combo.clear()
+        files = sorted(rec_dir.glob("*.json")) if rec_dir.is_dir() else []
+        if not files:
+            self._rec_combo.addItem("（还没有录制任务，点上方红色按钮录一个）", "")
+            self._btn_play_rec.setEnabled(False)
+            self._btn_del_rec.setEnabled(False)
+            return
+        sel_idx = 0
+        for idx, p in enumerate(files):
+            self._rec_combo.addItem(p.stem, str(p))
+            if select_path and str(p) == select_path:
+                sel_idx = idx
+        self._rec_combo.setCurrentIndex(sel_idx)
+        self._btn_play_rec.setEnabled(not self._recording)
+        self._btn_del_rec.setEnabled(True)
+
+    def _on_play_recorded_clicked(self) -> None:
+        path = str(self._rec_combo.currentData() or "")
+        if path:
+            loops = int(self._rec_loop_cb.currentData())
+            self.request_run_recorded.emit(path, loops)
+
+    def _on_delete_recorded_clicked(self) -> None:
+        path = str(self._rec_combo.currentData() or "")
+        if path:
+            self.request_delete_recorded.emit(path)
 
     def refresh_template_statuses(self) -> None:
         """Check which guided template PNGs exist on disk and update button labels & badges."""

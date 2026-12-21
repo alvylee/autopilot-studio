@@ -76,3 +76,50 @@ def test_runner_immediate_stop() -> None:
     assert not t.is_alive()
     assert elapsed < 1.5
     assert result_holder == [False]
+
+
+def test_smart_action_recorder_learns_and_replays(tmp_path: Path) -> None:
+    import cv2
+    import numpy as np
+    from autopilot.drivers.mock_slg_full_driver import MockSLGFullDriver
+    from autopilot.workflow.recorder import SmartActionRecorder
+
+    drv = MockSLGFullDriver()
+    drv.connect()
+    # Jump straight to world map for demonstrating a gathering loop
+    drv.scene = "world"
+
+    recorder = SmartActionRecorder(base_dir=tmp_path, session_id="testrec")
+
+    # User demonstrates 4 clicks on the live screen: SEARCH -> SEARCH FARM -> GATHER -> MARCH
+    clicks = [(115, 378), (480, 392), (480, 392), (480, 397)]
+    for cx, cy in clicks:
+        frame = drv.screenshot()
+        rec = recorder.record_tap(frame, cx, cy)
+        assert rec.kind in ("ocr", "image", "tap")
+        drv.tap(cx, cy)
+
+    assert drv.marches_sent == 1
+    assert len(recorder.actions) == 4
+    assert any(a.kind == "ocr" for a in recorder.actions)
+
+    # Also test icon-only learning (no text, rich texture -> find_image_click)
+    icon_canvas = np.full((300, 400, 3), 30, dtype=np.uint8)
+    cv2.circle(icon_canvas, (120, 120), 22, (50, 210, 250), -1)
+    cv2.rectangle(icon_canvas, (108, 108), (132, 132), (255, 255, 255), 3)
+    icon_rec = recorder.record_tap(icon_canvas, 120, 120)
+    assert icon_rec.kind == "image"
+    assert (tmp_path / icon_rec.step.params["template_path"]).is_file()
+    recorder.undo_last()  # remove synthetic icon step before replaying the 4-step world gather loop
+
+    # Replay the learned 4-step workflow in a 2x loop on a fresh simulator!
+    wf = recorder.build_workflow(name="示范采集", loop_count=2)
+    drv2 = MockSLGFullDriver()
+    drv2.connect()
+    drv2.scene = "world"
+
+    runner = WorkflowRunner(driver=drv2, base_dir=tmp_path)
+    ok = runner.run(wf)
+    assert ok
+    assert drv2.marches_sent == 2
+

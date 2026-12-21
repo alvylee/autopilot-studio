@@ -2,6 +2,7 @@
 
 from autopilot.workflow.schema import STEP_CATALOG, Step, Workflow, create_default_step
 from autopilot.workflow.runner import RunnerCallbacks, WorkflowRunner
+from autopilot.workflow.recorder import RecordedAction, SmartActionRecorder
 
 __all__ = [
     "STEP_CATALOG",
@@ -10,4 +11,6 @@ __all__ = [
     "create_default_step",
     "RunnerCallbacks",
     "WorkflowRunner",
+    "RecordedAction",
+    "SmartActionRecorder",
 ]

@@ -58,6 +58,7 @@ from autopilot.ui.step_editor import StepEditorWidget
 from autopilot.ui.worker import SceneWorker, WorkflowWorker
 from autopilot.vision.matcher import save_image_unicode
 from autopilot.vision.ocr import get_ocr_engine
+from autopilot.workflow.recorder import SmartActionRecorder
 from autopilot.workflow.runner import WorkflowRunner
 from autopilot.workflow.schema import STEP_CATALOG, Step, Workflow, create_default_step
 
@@ -80,6 +81,8 @@ class MainWindow(QMainWindow):
         self._is_simple_ui: bool = True
         self._pending_guided_slot: Optional[tuple[str, str]] = None  # (slot_id, rel_path)
         self._pending_teach_button: bool = False
+        self._recorder = SmartActionRecorder(base_dir=base_dir)
+        self._is_recording: bool = False
 
         # Mode 1: Game Scene State Machine
         self._scene_profile = SceneProfile(name="SLG 挂机状态机")
@@ -240,6 +243,11 @@ class MainWindow(QMainWindow):
         self._simple_panel.request_world_target_changed.connect(self._apply_world_target)
         self._simple_panel.request_guided_crop.connect(self._start_guided_crop)
         self._simple_panel.request_teach_button.connect(self._start_teach_button)
+        self._simple_panel.request_toggle_record.connect(self._toggle_demonstration_recording)
+        self._simple_panel.request_undo_record.connect(self._undo_recorded_step)
+        self._simple_panel.request_cancel_record.connect(self._cancel_demonstration_recording)
+        self._simple_panel.request_run_recorded.connect(self._run_recorded_task)
+        self._simple_panel.request_delete_recorded.connect(self._delete_recorded_task)
         self._simple_panel.request_start_stop.connect(self._on_simple_start_stop)
         self._simple_panel.request_pause.connect(self._toggle_pause)
 
@@ -503,6 +511,8 @@ class MainWindow(QMainWindow):
 
         self._canvas = ScreenCanvas()
         self._canvas.live_tap_requested.connect(self._on_canvas_live_tap)
+        self._canvas.record_tap_requested.connect(self._on_canvas_record_tap)
+        self._canvas.record_swipe_requested.connect(self._on_canvas_record_swipe)
         self._canvas.cursor_moved.connect(self._on_canvas_cursor_moved)
         self._canvas.point_picked.connect(self._on_canvas_point_picked)
         self._canvas.roi_picked.connect(self._on_canvas_roi_picked)
@@ -684,6 +694,181 @@ class MainWindow(QMainWindow):
         else:
             self._left_tabs.setCurrentIndex(self.TAB_SCENE)
             self._start_active_mode()
+
+    # =========================================================================
+    # Demonstration Recording ("手动做一遍，软件直接学会")
+    # =========================================================================
+
+    def _toggle_demonstration_recording(self) -> None:
+        if self._is_recording:
+            self._finish_demonstration_recording()
+        else:
+            self._start_demonstration_recording()
+
+    def _start_demonstration_recording(self) -> None:
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.information(self, "请先连接模拟器", "请先点击【一键连接 MuMu 模拟器】，画面出现后再开始示范录制。")
+            return
+        if self._worker is not None and self._worker.isRunning():
+            self._stop_execution()
+
+        self._is_recording = True
+        self._pending_guided_slot = None
+        self._pending_teach_button = False
+        self._recorder.reset()
+        self._refresh_screen_once()
+        self._auto_refresh_cb.setChecked(True)
+
+        self._guide_banner.setStyleSheet(
+            "QFrame { background-color: #7F1D1D; border: 1px solid #F87171; border-radius: 6px; }"
+        )
+        self._guide_banner_lbl.setText(
+            "🔴 示范录制进行中 — 请直接在下方游戏画面上操作（点击或滑动），做完后点左侧绿色【结束录制并保存】！"
+        )
+        self._guide_banner.setVisible(True)
+        self._set_canvas_mode("record")
+        self._simple_panel.set_recording_state(True, step_count=0)
+        self._simple_panel.update_recorded_steps([])
+        self._simple_panel.set_live_hint("正在示范录制：你在右边点每一步，软件会自动学习文字或图标。", color="#FCA5A5")
+        self._append_log("INFO", "开始示范录制：请在右侧画面上完整演示一遍操作流程。")
+
+    def _on_canvas_record_tap(self, x: int, y: int) -> None:
+        if not self._is_recording or self._driver is None or not self._driver.is_connected:
+            return
+        frame = self._canvas.current_frame()
+        if frame is None:
+            frame = self._driver.screenshot()
+        # Learn from the screen BEFORE the click changes it!
+        rec = self._recorder.record_tap(frame, x, y)
+        try:
+            self._driver.tap(x, y)
+        except Exception as exc:
+            self._append_log("ERROR", f"发送点击失败: {exc}")
+
+        if rec.highlight_rect is not None:
+            self._canvas.set_matches(
+                [MatchResult(found=True, rect=rec.highlight_rect, confidence=1.0, label=rec.summary)]
+            )
+        self._simple_panel.update_recorded_steps([a.summary for a in self._recorder.actions])
+        self._append_log("SUCCESS", f"[示范录制 第{len(self._recorder.actions)}步] {rec.summary}")
+        QTimer.singleShot(550, self._refresh_screen_once)
+
+    def _on_canvas_record_swipe(self, x1: int, y1: int, x2: int, y2: int) -> None:
+        if not self._is_recording or self._driver is None or not self._driver.is_connected:
+            return
+        frame = self._canvas.current_frame()
+        if frame is None:
+            frame = self._driver.screenshot()
+        rec = self._recorder.record_swipe(frame, x1, y1, x2, y2, duration_ms=350)
+        try:
+            self._driver.swipe(x1, y1, x2, y2, duration_ms=350)
+        except Exception as exc:
+            self._append_log("ERROR", f"发送滑动失败: {exc}")
+
+        self._simple_panel.update_recorded_steps([a.summary for a in self._recorder.actions])
+        self._append_log("SUCCESS", f"[示范录制 第{len(self._recorder.actions)}步] {rec.summary}")
+        QTimer.singleShot(600, self._refresh_screen_once)
+
+    def _undo_recorded_step(self) -> None:
+        if not self._is_recording:
+            return
+        removed = self._recorder.undo_last()
+        if removed is not None:
+            self._simple_panel.update_recorded_steps([a.summary for a in self._recorder.actions])
+            self._append_log("WARN", f"已撤销示范步骤: {removed.summary}")
+
+    def _stop_recording_ui(self) -> None:
+        self._is_recording = False
+        self._guide_banner.setVisible(False)
+        self._guide_banner.setStyleSheet(
+            "QFrame { background-color: #1E3A8A; border: 1px solid #60A5FA; border-radius: 6px; }"
+        )
+        self._set_canvas_mode("browse")
+        self._simple_panel.set_recording_state(False)
+
+    def _cancel_demonstration_recording(self) -> None:
+        self._recorder.reset()
+        self._stop_recording_ui()
+        self._simple_panel.set_live_hint("已取消示范录制。", color="#94A3B8")
+        self._append_log("WARN", "已取消本次示范录制。")
+
+    def _finish_demonstration_recording(self) -> None:
+        if not self._recorder.actions:
+            self._cancel_demonstration_recording()
+            QMessageBox.information(self, "未记录任何操作", "尚未在右侧画面点击任何操作，已退出录制。")
+            return
+
+        default_name = f"示范任务_{time.strftime('%H%M')}"
+        name, ok = QInputDialog.getText(
+            self,
+            "保存示范录制任务",
+            f"本次共学到 {len(self._recorder.actions)} 个视觉步骤，请给它起个名字（例如：打野蛮人 / 采集农田）：",
+            text=default_name,
+        )
+        self._stop_recording_ui()
+        if not ok or not name.strip():
+            self._append_log("WARN", "未保存示范录制任务。")
+            return
+
+        safe_name = "".join(c for c in name.strip() if c.isalnum() or c in ("_", "-", " ")) or default_name
+        wf = self._recorder.build_workflow(name=name.strip(), loop_count=1)
+        out_path = self.base_dir / "workflows" / "recorded" / f"{safe_name}.json"
+        wf.save_json(out_path)
+
+        # Also sync into Pro Workflow tab for optional fine-tuning
+        self._workflow = wf
+        self._workflow_path = out_path
+        self._rebuild_step_tree()
+
+        self._simple_panel.refresh_recorded_tasks(select_path=str(out_path))
+        self._simple_panel.set_live_hint(
+            f"✓ 已学会【{name.strip()}】（共 {len(self._recorder.actions)} 步）！点击左侧【▶ 回放录制】即可自动循环运行！",
+            color="#34D399",
+        )
+        self._append_log("SUCCESS", f"示范录制已保存: {out_path.name}（共 {len(self._recorder.actions)} 步）")
+
+    def _run_recorded_task(self, file_path: str, loop_count: int) -> None:
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.warning(self, "未连接设备", "请先点击【一键连接 MuMu 模拟器】。")
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+        p = Path(file_path)
+        if not p.is_file():
+            QMessageBox.warning(self, "文件不存在", f"找不到录制文件: {file_path}")
+            return
+
+        raw_wf = Workflow.load_json(p)
+        # Apply user-selected loop count cleanly without mutating the saved file
+        run_wf = Workflow(name=raw_wf.name, description=raw_wf.description)
+        base_steps = raw_wf.steps
+        if len(base_steps) == 1 and base_steps[0].type == "loop":
+            base_steps = base_steps[0].children
+        if loop_count != 1:
+            loop_step = create_default_step(
+                "loop",
+                name="无限循环回放" if loop_count <= 0 else f"循环回放 {loop_count} 次",
+                iterations=int(loop_count),
+            )
+            loop_step.children = base_steps
+            run_wf.steps = [loop_step]
+        else:
+            run_wf.steps = base_steps
+
+        self._workflow = run_wf
+        self._rebuild_step_tree()
+        self._simple_panel.set_live_hint(
+            f"正在回放录制任务【{raw_wf.name}】（{'无限循环' if loop_count <= 0 else f'{loop_count} 次'}）...",
+            color="#34D399",
+        )
+        self._launch_workflow_worker(workflow=run_wf)
+
+    def _delete_recorded_task(self, file_path: str) -> None:
+        p = Path(file_path)
+        if p.is_file():
+            p.unlink(missing_ok=True)
+            self._simple_panel.refresh_recorded_tasks()
+            self._append_log("INFO", f"已删除录制任务: {p.name}")
 
     # =========================================================================
     # Device Management

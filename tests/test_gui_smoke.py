@@ -56,6 +56,18 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert by_id["mumu_gather_tile_btn"].enabled is True
     assert "农田" in by_id["mumu_search_select_target_tab"].conditions[0].params["query"]
 
+    # Smoke-test demonstration recording mode start -> record tap -> undo -> cancel
+    win._start_demonstration_recording()
+    app.processEvents()
+    assert win._is_recording is True
+    assert win._canvas.mode == "record"
+    win._on_canvas_record_tap(865, 106)
+    assert len(win._recorder.actions) == 1
+    win._undo_recorded_step()
+    assert len(win._recorder.actions) == 0
+    win._cancel_demonstration_recording()
+    assert win._is_recording is False
+
     # Render Simple Mode screenshot
     simple_shot = tmp_path / "studio_simple_mode.png"
     assert win.grab().save(str(simple_shot))
