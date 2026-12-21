@@ -1,4 +1,4 @@
-"""Unit tests for the zero-screenshot Rise of Kingdoms RoKTaskBot engine."""
+"""Unit tests for the hybrid Template + OCR Rise of Kingdoms RoKTaskBot engine."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import numpy as np
 from autopilot.drivers.base import DeviceDriver
 from autopilot.models import DeviceInfo, MatchResult, Rect
 from autopilot.rok.bot import (
+    DEFAULT_ROK_ASSETS_DIR,
     POS_MAGNIFIER,
     POS_MAP_CENTER,
     POS_TAB_BARBARIAN,
@@ -19,6 +20,7 @@ from autopilot.rok.bot import (
     RoKConfig,
     RoKTaskBot,
 )
+from autopilot.vision.matcher import load_image_unicode
 
 
 def _make_item(text: str, cx: int, cy: int, w: int = 80, h: int = 32, conf: float = 0.96) -> MatchResult:
@@ -29,6 +31,15 @@ def _make_item(text: str, cx: int, cy: int, w: int = 80, h: int = 32, conf: floa
         text=text,
         label=text,
     )
+
+
+def _paste_tpl(canvas: np.ndarray, tpl_name: str, x: int, y: int, scale: float = 1.0) -> tuple[int, int]:
+    tpl = load_image_unicode(DEFAULT_ROK_ASSETS_DIR / tpl_name)
+    if abs(scale - 1.0) > 1e-6:
+        tpl = cv2.resize(tpl, (int(round(tpl.shape[1] * scale)), int(round(tpl.shape[0] * scale))))
+    th, tw = tpl.shape[:2]
+    canvas[y : y + th, x : x + tw] = tpl
+    return x + tw // 2, y + th // 2
 
 
 class _ScriptedDriver(DeviceDriver):
@@ -91,6 +102,99 @@ def test_resolution_scaling() -> None:
     assert RoKTaskBot._scale_pt(frame_1080, 640, 320) == (960, 480)
 
 
+def test_detect_gui_state_and_safe_window_close(monkeypatch) -> None:
+    bot = RoKTaskBot(driver=_ScriptedDriver())
+
+    # 1. HOME (globe button in bottom-left)
+    home_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(home_frame, "map_button_0.png", 20, 620)
+    st, hit = bot.detect_gui_state(home_frame)
+    assert st == "HOME" and hit is not None
+
+    # 2. MAP (castle button in bottom-left) at 1920x1080 (1.5x multi-scale check!)
+    map_frame_1080 = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+    _paste_tpl(map_frame_1080, "home_button_0.png", 30, 930, scale=1.5)
+    st2, hit2 = bot.detect_gui_state(map_frame_1080)
+    assert st2 == "MAP" and hit2 is not None
+
+    # 3. WINDOW takes priority over dimmed HOME button, and _dismiss_popups_safely taps X center!
+    win_state = {"open": True}
+    modal_frame = home_frame.copy()
+    x_cx, x_cy = _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    def on_tap(tx: int, ty: int) -> None:
+        if abs(tx - x_cx) <= 15 and abs(ty - x_cy) <= 15:
+            win_state["open"] = False
+
+    drv = _ScriptedDriver(on_tap=on_tap, frame_fn=lambda: modal_frame if win_state["open"] else home_frame)
+    bot2 = RoKTaskBot(driver=drv)
+    monkeypatch.setattr(bot2, "_sleep", lambda _s: None)
+    bot2._dismiss_popups_safely(max_taps=3)
+    assert win_state["open"] is False
+    assert len(drv.taps) == 1
+    assert abs(drv.taps[0][0] - x_cx) <= 10 and abs(drv.taps[0][1] - x_cy) <= 10
+
+    # 4. VERIFICATION template triggers VERIFICATION state
+    ver_frame = home_frame.copy()
+    _paste_tpl(ver_frame, "verification_verify_title.png", 500, 160)
+    st_ver, hit_ver = bot.detect_gui_state(ver_frame)
+    assert st_ver == "VERIFICATION" and hit_ver is not None
+
+
+def test_relaxed_ocr_normalization_and_word_boundaries() -> None:
+    # CJK spaces removed, English word boundaries preserved
+    assert RoKTaskBot._normalize_ocr_text("搜 索") == "搜索"
+    assert RoKTaskBot._normalize_ocr_text("  Attack   50 ") == "Attack 50"
+
+    assert RoKTaskBot._find_regex_in_items([_make_item("搜 索", 500, 500)], r"(?:搜索|\bSearch\b)") is not None
+    assert (
+        RoKTaskBot._find_regex_in_items(
+            [_make_item("Search Player", 500, 500)],
+            r"(?:搜索|\bSearch\b)",
+            exclude_pattern=r"Player|玩家",
+        )
+        is None
+    )
+    assert RoKTaskBot._find_regex_in_items([_make_item("Attack 50", 500, 500)], r"(?:攻击|\bAttack\b)") is not None
+    assert RoKTaskBot._find_regex_in_items([_make_item("March 00:42", 500, 500)], r"(?:行军|\bMarch\b)") is not None
+    # Ensure short words don't cause false positives
+    assert RoKTaskBot._find_regex_in_items([_make_item("Gold Deposit", 500, 500)], r"(?:前往|\bGo\b)") is None
+    assert RoKTaskBot._find_regex_in_items([_make_item("Upgrading 01:00", 500, 500)], r"(?:升级|\bUpgrade\b)") is None
+    assert RoKTaskBot._find_regex_in_items([_make_item("Claimed", 500, 500)], r"(?:领取|\bClaim\b)") is None
+
+
+def test_decreasing_button_and_menu_opened_templates(monkeypatch) -> None:
+    # 1. decreasing_button.png exact hit
+    dec_frame = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    dcx, dcy = _paste_tpl(dec_frame, "decreasing_button.png", 350, 520)
+    drv = _ScriptedDriver(frame_fn=lambda: dec_frame)
+    bot = RoKTaskBot(driver=drv)
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    bot._step_down_search_level(dec_frame, last_search_hit=None, tab_pos=POS_TAB_FOOD)
+    assert len(drv.taps) == 1
+    assert abs(drv.taps[0][0] - dcx) <= 5 and abs(drv.taps[0][1] - dcy) <= 5
+
+    # 2. menu_opened.png -> MUST NOT tap toggle (prevents closing an already-open menu!)
+    open_frame = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    _paste_tpl(open_frame, "menu_opened.png", 1210, 640)
+    drv_open = _ScriptedDriver(frame_fn=lambda: open_frame)
+    bot_open = RoKTaskBot(driver=drv_open)
+    monkeypatch.setattr(bot_open, "_sleep", lambda _s: None)
+    bot_open._ensure_bottom_menu_open()
+    assert drv_open.taps == []
+
+    # 3. menu_button.png -> taps exact toggle button to open
+    closed_frame = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    mcx, mcy = _paste_tpl(closed_frame, "menu_button.png", 1204, 646)
+    drv_closed = _ScriptedDriver(frame_fn=lambda: closed_frame)
+    bot_closed = RoKTaskBot(driver=drv_closed)
+    monkeypatch.setattr(bot_closed, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot_closed, "_ocr_items", lambda _f, roi_1280=None, min_conf=0.42: [])
+    bot_closed._ensure_bottom_menu_open()
+    assert len(drv_closed.taps) == 1
+    assert abs(drv_closed.taps[0][0] - mcx) <= 5 and abs(drv_closed.taps[0][1] - mcy) <= 5
+
+
 def test_safety_guard_verification_pauses_and_alerts(monkeypatch) -> None:
     driver = _ScriptedDriver()
     alerts: list[tuple[str, str]] = []
@@ -100,7 +204,6 @@ def test_safety_guard_verification_pauses_and_alerts(monkeypatch) -> None:
 
     def on_alert(title: str, msg: str) -> None:
         alerts.append((title, msg))
-        # Stop after verifying bot pauses (so test doesn't block forever)
         assert bot is not None
         threading.Timer(0.08, bot.stop).start()
 
@@ -120,16 +223,15 @@ def test_safety_guard_verification_pauses_and_alerts(monkeypatch) -> None:
     monkeypatch.setattr(
         bot,
         "_ocr_items",
-        lambda frame, roi_1280=None, min_conf=0.45: [_make_item("人机验证 Verification", 640, 220)],
+        lambda frame, roi_1280=None, min_conf=0.42: [_make_item("人机验证 Verification", 640, 220)],
     )
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
 
     ok = bot.run(max_cycles=1)
-    assert ok is False  # Aborted cleanly after human alert + stop
+    assert ok is False
     assert len(alerts) == 1
     assert "人机验证" in alerts[0][0]
     assert "paused" in states
-    # Crucially: NEVER taps the verification dialog!
     assert driver.taps == []
 
 
@@ -161,28 +263,26 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
     driver = _ScriptedDriver(on_tap=on_tap)
     bot = RoKTaskBot(driver=driver, config=RoKConfig(upgrade_attempts=2))
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
-    monkeypatch.setattr(bot, "_ensure_home_city", lambda: None)
+    monkeypatch.setattr(bot, "_ensure_home_city", lambda: True)
     monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
 
-    def fake_ocr(_frame, roi_1280=None, min_conf=0.45):
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
         if state["screen"] == "free_btn":
-            return [_make_item("免费", 650, 400)]
+            return [_make_item("Free", 650, 400)]
         if state["screen"] == "panel_prereq_missing":
-            # Both "前往" (prereq missing) and disabled "升级" are on screen!
             return [
-                _make_item("学院 Lv.10", 800, 260),
-                _make_item("前往", 940, 260),
-                _make_item("升级", 860, 560),
+                _make_item("Academy Lv.10", 800, 260),
+                _make_item("Go", 940, 260),
+                _make_item("Upgrade", 860, 560),
             ]
         if state["screen"] == "panel_prereq_ready":
-            return [_make_item("升级", 860, 560)]
+            return [_make_item("Upgrade", 860, 560)]
         return []
 
     monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
 
     upgraded = bot.task_upgrade_building()
     assert upgraded is True
-    # Must tap Free (650,400) -> Go (940,260) -> Upgrade (860,560), never clicking disabled Upgrade before Go!
     assert (650, 400) in driver.taps
     assert (940, 260) in driver.taps
     assert (860, 560) in driver.taps
@@ -193,7 +293,7 @@ def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:
     driver = _ScriptedDriver()
     bot = RoKTaskBot(driver=driver, config=RoKConfig(upgrade_attempts=1))
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
-    monkeypatch.setattr(bot, "_ensure_home_city", lambda: None)
+    monkeypatch.setattr(bot, "_ensure_home_city", lambda: True)
 
     dismissed = {"count": 0}
     monkeypatch.setattr(
@@ -204,10 +304,10 @@ def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:
     monkeypatch.setattr(
         bot,
         "_ocr_items",
-        lambda _f, roi_1280=None, min_conf=0.45: [
-            _make_item("升级中 01:20:00", 820, 280),
-            _make_item("加速", 960, 280),
-            _make_item("升级", 860, 560),
+        lambda _f, roi_1280=None, min_conf=0.42: [
+            _make_item("Upgrading 01:20:00", 820, 280),
+            _make_item("Speed Up", 960, 280),
+            _make_item("Upgrade", 860, 560),
         ],
     )
 
@@ -216,13 +316,13 @@ def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:
     assert dismissed["count"] >= 1
 
 
-def test_gather_resource_full_flow(monkeypatch) -> None:
+def test_gather_resource_full_flow_with_spaced_ocr(monkeypatch) -> None:
     state = {"screen": "world_map"}
 
     def on_tap(x: int, y: int) -> None:
         if state["screen"] == "world_map" and abs(x - POS_MAGNIFIER[0]) < 30 and abs(y - POS_MAGNIFIER[1]) < 30:
             state["screen"] = "search_open"
-        elif state["screen"] == "search_open" and abs(x - 450) < 40 and abs(y - 520) < 40:
+        elif state["screen"] == "search_open" and abs(x - 450) < 40 and abs(y - 450) < 40:
             state["screen"] = "node_centered"
         elif state["screen"] == "node_centered" and abs(x - POS_MAP_CENTER[0]) < 30 and abs(y - POS_MAP_CENTER[1]) < 30:
             state["screen"] = "node_popup"
@@ -240,17 +340,18 @@ def test_gather_resource_full_flow(monkeypatch) -> None:
     )
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
     monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(bot, "detect_gui_state", lambda _f: ("MAP", None) if state["screen"] == "world_map" else ("UNKNOWN", None))
 
-    def fake_ocr(_frame, roi_1280=None, min_conf=0.45):
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
         s = state["screen"]
         if s == "search_open":
-            return [_make_item("农田", 450, 640), _make_item("搜索", 450, 520)]
+            return [_make_item("Cropland", 450, 640), _make_item("搜 索", 450, 450)]
         if s == "node_popup":
-            return [_make_item("采集", 900, 500)]
+            return [_make_item("Lv.5 Cropland", 860, 220), _make_item("  Gather  ", 900, 500)]
         if s == "troop_select":
-            return [_make_item("创建部队", 1020, 200)]
+            return [_make_item("New Troops", 1020, 200)]
         if s == "march_confirm":
-            return [_make_item("行军", 980, 620)]
+            return [_make_item("March 00:48", 980, 620)]
         return []
 
     monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
@@ -268,7 +369,7 @@ def test_attack_barbarians_flow_and_ap_stop(monkeypatch) -> None:
     def on_tap(x: int, y: int) -> None:
         if state["screen"] == "world_map" and abs(x - POS_MAGNIFIER[0]) < 30:
             state["screen"] = "search_open"
-        elif state["screen"] == "search_open" and abs(x - 255) < 40 and abs(y - 520) < 40:
+        elif state["screen"] == "search_open" and abs(x - 255) < 40 and abs(y - 450) < 40:
             state["screen"] = "barb_centered"
         elif state["screen"] == "barb_centered" and abs(x - POS_MAP_CENTER[0]) < 30:
             state["screen"] = "barb_popup"
@@ -278,7 +379,7 @@ def test_attack_barbarians_flow_and_ap_stop(monkeypatch) -> None:
             state["screen"] = "march_confirm"
         elif state["screen"] == "march_confirm" and abs(x - 980) < 40:
             state["screen"] = "world_map"
-            state["ap_empty"] = True  # Second round hits insufficient AP!
+            state["ap_empty"] = True
 
     driver = _ScriptedDriver(on_tap=on_tap)
     bot = RoKTaskBot(
@@ -287,25 +388,26 @@ def test_attack_barbarians_flow_and_ap_stop(monkeypatch) -> None:
     )
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
     monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(bot, "detect_gui_state", lambda _f: ("MAP", None) if state["screen"] == "world_map" else ("UNKNOWN", None))
 
-    def fake_ocr(_frame, roi_1280=None, min_conf=0.45):
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
         s = state["screen"]
         if s == "search_open":
-            return [_make_item("野蛮人", 255, 640), _make_item("搜索", 255, 520)]
+            return [_make_item("Barbarians", 255, 640), _make_item("Search", 255, 450)]
         if s == "barb_popup":
-            return [_make_item("攻击", 900, 500)]
+            return [_make_item("Attack 50", 900, 500)]
         if s == "ap_modal":
-            return [_make_item("行动力不足", 640, 260)]
+            return [_make_item("Insufficient Action Points", 640, 260)]
         if s == "troop_select":
-            return [_make_item("创建部队", 1020, 200)]
+            return [_make_item("New Troops", 1020, 200)]
         if s == "march_confirm":
-            return [_make_item("行军", 980, 620)]
+            return [_make_item("March 01:05", 980, 620)]
         return []
 
     monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
 
     dispatched = bot.task_attack_barbarians()
-    assert dispatched == 1  # Round 1 succeeded, Round 2 gracefully stopped on insufficient AP
+    assert dispatched == 1
     assert POS_TAB_BARBARIAN in driver.taps
 
 
@@ -331,7 +433,7 @@ def test_tutorial_ocr_and_spotlight(monkeypatch) -> None:
     monkeypatch.setattr(
         bot,
         "_ocr_items",
-        lambda _f, roi_1280=None, min_conf=0.45: [_make_item("跳过", 1180, 60)] if state["phase"] == "skip" else [],
+        lambda _f, roi_1280=None, min_conf=0.42: [_make_item("Skip", 1180, 60)] if state["phase"] == "skip" else [],
     )
 
     bot.task_tutorial(max_steps=10)

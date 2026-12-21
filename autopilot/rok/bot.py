@@ -1,9 +1,12 @@
-"""High-level Rise of Kingdoms (万国觉醒) zero-screenshot Task Bot Engine.
+"""High-level Rise of Kingdoms (万国觉醒) hybrid Template + OCR Task Bot Engine.
 
-Combines proven 1280x720 fixed HUD coordinate layouts (auto-scaled to any resolution)
-with offline Chinese/English RapidOCR and spotlight tutorial detection.
-Includes strict safety guards: immediately pauses and alerts human on any verification
-dialog (never attempts to bypass CAPTCHAs) and cancels accidental exit-game prompts.
+Combines:
+1. MIT open-source RoK GuiDetector state detection (HOME / MAP / WINDOW / VERIFICATION)
+   using language-independent core UI templates in `assets/rok/` (resolution-scaled).
+2. Relaxed bilingual (EN + ZH) offline RapidOCR with CJK whitespace normalization +
+   multi-scale OpenCV template matching + proven 1280x720 coordinate fallbacks.
+3. Strict safety guards: immediately pauses and alerts human on any verification
+   dialog (never attempts to bypass CAPTCHAs) and cancels accidental exit-game prompts.
 """
 
 from __future__ import annotations
@@ -12,36 +15,59 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional
+from pathlib import Path
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
 from autopilot.drivers.base import DeviceDriver
 from autopilot.models import MatchResult, Rect
+from autopilot.vision.matcher import find_template, load_image_unicode
 from autopilot.vision.ocr import get_ocr_engine
 from autopilot.vision.tutorial import find_tutorial_spotlight
 
 
-# Reference 1280x720 coordinates (derived from open-source MIT RoK layout conventions, auto-scaled at runtime)
+# Reference 1280x720 coordinates (derived from MIT RoK layout conventions, auto-scaled at runtime)
 REF_W, REF_H = 1280, 720
 
-POS_HOME_MAP_TOGGLE = (60, 640)     # Bottom-left City <-> World Map toggle
-POS_MAGNIFIER = (60, 540)           # Bottom-left World Map Search magnifier
-POS_MAP_CENTER = (640, 320)         # Camera-centered target node/barbarian after Search
-POS_TAB_BARBARIAN = (255, 640)      # Search panel: Barbarians tab
-POS_TAB_FOOD = (450, 640)           # Search panel: Cropland / Food tab
-POS_TAB_WOOD = (640, 640)           # Search panel: Logging Camp / Wood tab
-POS_TAB_STONE = (830, 640)          # Search panel: Stone Deposit tab
-POS_TAB_GOLD = (1030, 640)          # Search panel: Gold Deposit tab
-POS_QUEST_ICON = (45, 170)          # Left-side Quests / Daily Objectives entry
-POS_QUEST_TAB_MAIN = (100, 180)     # Quests modal -> Quests tab
-POS_QUEST_TAB_DAILY = (100, 320)    # Quests modal -> Daily Objectives tab
+POS_HOME_MAP_TOGGLE = (60, 640)        # Bottom-left City <-> World Map toggle (10,602,113,709)
+POS_MAGNIFIER = (60, 540)              # Bottom-left World Map Search magnifier
+POS_MAP_CENTER = (640, 320)            # Camera-centered target node/barbarian after Search
+POS_TAB_BARBARIAN = (255, 640)         # Search panel: Barbarians tab
+POS_TAB_FOOD = (450, 640)              # Search panel: Cropland / Food tab
+POS_TAB_WOOD = (640, 640)              # Search panel: Logging Camp / Wood tab
+POS_TAB_STONE = (830, 640)             # Search panel: Stone Deposit tab
+POS_TAB_GOLD = (1030, 640)             # Search panel: Gold Deposit tab
+POS_QUEST_ICON = (45, 170)             # Left-side Quests / Daily Objectives entry
+POS_QUEST_TAB_MAIN = (100, 180)        # Quests modal -> Quests tab
+POS_QUEST_TAB_DAILY = (100, 320)       # Quests modal -> Daily Objectives tab
 POS_DAILY_CHESTS = [(355, 200), (530, 200), (710, 200), (885, 200), (1050, 200)]
-POS_MENU_TOGGLE = (1220, 650)       # Bottom-right expandable menu toggle
-POS_ALLIANCE_BTN = (970, 630)       # Alliance button inside bottom menu
+POS_MENU_TOGGLE = (1230, 668)          # Bottom-right expandable menu toggle (1204,646,1257,693)
+POS_ALLIANCE_BTN = (970, 630)          # Alliance button inside bottom menu
 POS_ALLIANCE_HELP_ENTRY = (941, 406)
 POS_ALLIANCE_HELP_ALL = (650, 650)
-POS_SAFE_CLOSE_TOP_RIGHT = (1220, 60)  # Blank safe tap area to close popups without pressing Android BACK
+
+# Modal X close fallback (center of reference WINDOW_IMG_PATH (1065, 56, 1128, 112))
+POS_MODAL_CLOSE_X = (1096, 84)
+# Proven button fallback positions (used only after confirming the expected panel is open)
+POS_FALLBACK_GATHER = (950, 500)
+POS_FALLBACK_NEW_TROOPS = (1010, 145)
+POS_FALLBACK_MARCH = (960, 620)
+
+# Standard reference ROIs (x, y, w, h) in 1280x720
+ROI_HOME_MAP_BTN = (0, 580, 145, 140)
+ROI_MODAL_CLOSE_X = (860, 10, 410, 210)
+ROI_MENU_CORNER = (1130, 550, 150, 170)
+ROI_SEARCH_PANEL = (110, 320, 1060, 380)
+ROI_NODE_ACTION = (420, 220, 820, 480)
+ROI_NEW_TROOPS = (700, 70, 560, 380)
+ROI_MARCH_BTN = (680, 460, 580, 250)
+ROI_MODAL_CENTER = (200, 70, 880, 540)
+
+import sys as _sys
+
+_APP_ROOT = Path(getattr(_sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
+DEFAULT_ROK_ASSETS_DIR = _APP_ROOT / "assets" / "rok"
 
 
 @dataclass
@@ -82,23 +108,26 @@ class _BotAborted(Exception):
 
 
 class RoKTaskBot:
-    """Zero-screenshot, resolution-adaptive Rise of Kingdoms task orchestrator."""
+    """Hybrid template + OCR, resolution-adaptive Rise of Kingdoms task orchestrator."""
 
     def __init__(
         self,
         driver: DeviceDriver,
         config: Optional[RoKConfig] = None,
         callbacks: Optional[RoKCallbacks] = None,
+        assets_dir: Optional[Path] = None,
     ) -> None:
         self.driver = driver
         self.config = config or RoKConfig()
         self.callbacks = callbacks or RoKCallbacks()
+        self.assets_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ROK_ASSETS_DIR
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._gather_cycle_idx = 0
         self.cycles_completed = 0
+        self._tpl_cache: dict[str, Optional[np.ndarray]] = {}
 
     # --- Lifecycle controls ---
 
@@ -156,8 +185,7 @@ class RoKTaskBot:
 
     def _capture(self) -> np.ndarray:
         self._check_control()
-        frame = self.driver.screenshot()
-        return frame
+        return self.driver.screenshot()
 
     @staticmethod
     def _scale_pt(frame: np.ndarray, x: int, y: int) -> tuple[int, int]:
@@ -175,26 +203,98 @@ class RoKTaskBot:
             max(1, int(round(roi_1280[3] * sy))),
         )
 
-    def _tap_ref(self, x: int, y: int, wait_after: float = 0.8, jitter: int = 4) -> None:
+    def _tap_ref(self, x: int, y: int, wait_after: float = 0.8, jitter: int = 4) -> tuple[int, int]:
         frame = self._capture()
         tx, ty = self._scale_pt(frame, x, y)
-        self.driver.tap(tx, ty, jitter=jitter)
+        res = self.driver.tap(tx, ty, jitter=jitter)
         self._sleep(wait_after)
+        return res
+
+    # --- Template matching (with automatic 1280x720 -> current resolution scaling) ---
+
+    def _load_tpl(self, name: str) -> Optional[np.ndarray]:
+        if name in self._tpl_cache:
+            return self._tpl_cache[name]
+        p = self.assets_dir / name
+        if not p.is_file():
+            self._tpl_cache[name] = None
+            return None
+        try:
+            img = load_image_unicode(p)
+        except Exception:
+            img = None
+        self._tpl_cache[name] = img
+        return img
+
+    def _match_templates(
+        self,
+        frame: np.ndarray,
+        names: Sequence[str],
+        threshold: float = 0.74,
+        roi_1280: Optional[tuple[int, int, int, int]] = None,
+        multi_scale: bool = True,
+    ) -> Optional[MatchResult]:
+        """Match any of the reference 1280x720 templates against `frame`, auto-scaling for resolution."""
+        h, w = frame.shape[:2]
+        base_scale = min(w / float(REF_W), h / float(REF_H))
+        scales = (
+            (base_scale * 0.92, base_scale, base_scale * 1.08)
+            if multi_scale
+            else (base_scale,)
+        )
+        roi = self._scale_roi(frame, roi_1280) if roi_1280 is not None else None
+
+        best: Optional[MatchResult] = None
+        for name in names:
+            tpl = self._load_tpl(name)
+            if tpl is None:
+                continue
+            res = find_template(
+                frame,
+                tpl,
+                threshold=threshold,
+                roi=roi,
+                multi_scale=True,
+                scales=scales,
+            )
+            if res.found and (best is None or res.confidence > best.confidence):
+                res.label = name
+                best = res
+        return best
+
+    # --- Relaxed bilingual OCR helpers ---
+
+    @staticmethod
+    def _normalize_ocr_text(text: str) -> str:
+        """Remove stray spaces between CJK characters and normalize ASCII whitespace."""
+        cleaned = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text.strip())
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        return cleaned
 
     def _ocr_items(
         self,
         frame: np.ndarray,
         roi_1280: Optional[tuple[int, int, int, int]] = None,
-        min_conf: float = 0.45,
+        min_conf: float = 0.42,
     ) -> list[MatchResult]:
         roi = self._scale_roi(frame, roi_1280) if roi_1280 is not None else None
         return get_ocr_engine().recognize(frame, roi=roi, min_confidence=min_conf)
 
-    @staticmethod
-    def _find_regex_in_items(items: list[MatchResult], pattern: str) -> Optional[MatchResult]:
+    @classmethod
+    def _find_regex_in_items(
+        cls,
+        items: list[MatchResult],
+        pattern: str,
+        exclude_pattern: Optional[str] = None,
+    ) -> Optional[MatchResult]:
         best: Optional[MatchResult] = None
         for it in items:
-            if re.search(pattern, it.text, flags=re.IGNORECASE):
+            norm = cls._normalize_ocr_text(it.text)
+            if not norm:
+                continue
+            if exclude_pattern and re.search(exclude_pattern, norm, flags=re.IGNORECASE):
+                continue
+            if re.search(pattern, norm, flags=re.IGNORECASE):
                 if best is None or it.confidence > best.confidence:
                     best = it
         return best
@@ -214,6 +314,85 @@ class RoKTaskBot:
                 out.append(it)
         return out
 
+    def _find_and_tap_button(
+        self,
+        ocr_pattern: Optional[str] = None,
+        templates: Sequence[str] = (),
+        tpl_threshold: float = 0.74,
+        roi_1280: Optional[tuple[int, int, int, int]] = None,
+        exclude_pattern: Optional[str] = None,
+        timeout: float = 3.0,
+        wait_after: float = 0.9,
+        label: str = "",
+        fallback_pos: Optional[tuple[int, int]] = None,
+    ) -> Optional[MatchResult]:
+        """Hybrid button locator: tries OpenCV template match AND relaxed OCR, with optional fallback."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        checked_modal_safety = False
+        last_ocr_texts: list[str] = []
+
+        while True:
+            frame = self._capture()
+
+            # 1. Fast template check first (handles stylized fonts & language-independent icons)
+            if templates:
+                tpl_hit = self._match_templates(
+                    frame, templates, threshold=tpl_threshold, roi_1280=roi_1280
+                )
+                if tpl_hit is not None and tpl_hit.center is not None:
+                    self._emit_frame(frame, [tpl_hit])
+                    tx, ty = self.driver.tap(tpl_hit.center[0], tpl_hit.center[1], jitter=4)
+                    self._log(
+                        "SUCCESS",
+                        f"模板命中并点击【{label or tpl_hit.label}】({tx}, {ty}, 置信度={tpl_hit.confidence:.2f})",
+                    )
+                    self._sleep(wait_after)
+                    return tpl_hit
+
+            # 2. Relaxed bilingual OCR check
+            if ocr_pattern:
+                items = self._ocr_items(frame, roi_1280=roi_1280)
+                last_ocr_texts = [self._normalize_ocr_text(it.text) for it in items if it.text.strip()]
+                self._check_safety_guards(frame, items)
+                hit = self._find_regex_in_items(items, ocr_pattern, exclude_pattern=exclude_pattern)
+                if hit is not None and hit.center is not None:
+                    self._emit_frame(frame, [hit])
+                    tx, ty = self.driver.tap(hit.center[0], hit.center[1], jitter=4)
+                    self._log("SUCCESS", f"OCR识别并点击【{label or hit.text}】({tx}, {ty})")
+                    self._sleep(wait_after)
+                    return hit
+
+            # Check modal center safety once on first miss when searching a narrow ROI
+            if roi_1280 is not None and not checked_modal_safety:
+                checked_modal_safety = True
+                self._check_safety_guards(frame, items=None)
+
+            if time.monotonic() >= deadline:
+                if fallback_pos is not None:
+                    tx, ty = self._scale_pt(frame, *fallback_pos)
+                    self.driver.tap(tx, ty, jitter=4)
+                    self._log(
+                        "WARN",
+                        f"【{label or '按钮'}】未直接识别到，已使用兜底坐标 ({tx}, {ty}) 点击"
+                        + (f"（区域文字: {', '.join(last_ocr_texts[:6])}）" if last_ocr_texts else ""),
+                    )
+                    self._sleep(wait_after)
+                    return MatchResult(
+                        found=True,
+                        rect=Rect(tx - 10, ty - 10, 20, 20),
+                        confidence=0.5,
+                        label=f"fallback:{label}",
+                    )
+                self._emit_frame(frame, [])
+                if last_ocr_texts:
+                    self._log(
+                        "INFO",
+                        f"未命中【{label or ocr_pattern}】，当前区域识别到文字: {', '.join(last_ocr_texts[:8])}",
+                    )
+                return None
+
+            self._sleep(0.35)
+
     def _find_and_tap_text(
         self,
         pattern: str,
@@ -222,51 +401,94 @@ class RoKTaskBot:
         wait_after: float = 0.9,
         label: str = "",
     ) -> Optional[MatchResult]:
-        """Poll screen with OCR until regex `pattern` appears, then tap it."""
-        deadline = time.monotonic() + max(0.0, timeout)
-        checked_modal_safety = False
-        while True:
-            frame = self._capture()
-            items = self._ocr_items(frame, roi_1280=roi_1280)
-            self._check_safety_guards(frame, items)
-            hit = self._find_regex_in_items(items, pattern)
-            if hit is not None and hit.center is not None:
-                self._emit_frame(frame, [hit])
-                tx, ty = self.driver.tap(hit.center[0], hit.center[1], jitter=4)
-                self._log("SUCCESS", f"识别并点击【{label or hit.text}】({tx}, {ty})")
-                self._sleep(wait_after)
-                return hit
-            # If searching a narrow ROI missed, check center modal area once for Verification/Exit popups
-            if roi_1280 is not None and not checked_modal_safety:
-                checked_modal_safety = True
-                self._check_safety_guards(frame, items=None)
-            if time.monotonic() >= deadline:
-                self._emit_frame(frame, [])
-                return None
-            self._sleep(0.35)
+        """Backwards-compatible wrapper for OCR-only button taps."""
+        return self._find_and_tap_button(
+            ocr_pattern=pattern,
+            roi_1280=roi_1280,
+            timeout=timeout,
+            wait_after=wait_after,
+            label=label,
+        )
+
+    # --- GuiDetector-style Core State Recognition (HOME / MAP / WINDOW / VERIFICATION) ---
+
+    def detect_gui_state(self, frame: np.ndarray) -> tuple[str, Optional[MatchResult]]:
+        """Identify RoK screen state using language-independent MIT core icon templates."""
+        # 1. Verification check (strictly for pause & alert — never bypass!)
+        ver_hit = self._match_templates(
+            frame,
+            (
+                "verification_verify_title.png",
+                "verification_verify_button.png",
+                "verification_chest.png",
+                "verification_chest_button.png",
+            ),
+            threshold=0.78,
+            roi_1280=ROI_MODAL_CENTER,
+        )
+        if ver_hit is not None:
+            return "VERIFICATION", ver_hit
+
+        # 2. Bottom-left Home (globe -> currently in City) vs Map (castle -> currently on World Map)
+        home_hit = self._match_templates(
+            frame, ("map_button_0.png", "map_button.png"), threshold=0.74, roi_1280=ROI_HOME_MAP_BTN
+        )
+        map_hit = self._match_templates(
+            frame, ("home_button_0.png", "home_button.png"), threshold=0.74, roi_1280=ROI_HOME_MAP_BTN
+        )
+
+        # 3. Modal close 'X' button (checked across top-right modal header region)
+        win_hit = self._match_templates(
+            frame, ("window.png",), threshold=0.72, roi_1280=ROI_MODAL_CLOSE_X
+        )
+        if win_hit is not None:
+            return "WINDOW", win_hit
+
+        if home_hit is not None and map_hit is not None:
+            return ("HOME", home_hit) if home_hit.confidence >= map_hit.confidence else ("MAP", map_hit)
+        if home_hit is not None:
+            return "HOME", home_hit
+        if map_hit is not None:
+            return "MAP", map_hit
+
+        return "UNKNOWN", None
 
     # --- Always-on safety guards ---
 
+    def _trigger_verification_pause(self, frame: np.ndarray, hit: MatchResult) -> None:
+        self._emit_frame(frame, [hit])
+        msg = "检测到游戏人机验证弹窗，已立即暂停挂机，请手动完成验证后再点击【继续】。"
+        self._log("WARN", msg)
+        if self.callbacks.on_alert:
+            self.callbacks.on_alert("人机验证提醒", msg)
+        self.pause()
+        self._check_control()
+
     def _check_safety_guards(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> None:
         """Pause and alert human on verification popups; cancel exit-game prompts; reconnect network."""
-        ocr_list = items if items is not None else self._ocr_items(frame, roi_1280=(220, 80, 840, 520))
+        # 1a. Fast template check for verification dialog
+        ver_tpl = self._match_templates(
+            frame,
+            ("verification_verify_title.png", "verification_verify_button.png", "verification_chest.png"),
+            threshold=0.78,
+            roi_1280=ROI_MODAL_CENTER,
+        )
+        if ver_tpl is not None:
+            self._trigger_verification_pause(frame, ver_tpl)
+            return
 
-        # 1. Human Verification / CAPTCHA -> PAUSE AND ALERT HUMAN (never bypass!)
-        verify_hit = self._find_regex_in_items(ocr_list, r"验证|Verification|Verify")
+        ocr_list = items if items is not None else self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
+
+        # 1b. OCR check for Human Verification / CAPTCHA -> PAUSE AND ALERT HUMAN (never bypass!)
+        verify_hit = self._find_regex_in_items(ocr_list, r"验证|Verification|\bVerify\b")
         if verify_hit is not None:
-            self._emit_frame(frame, [verify_hit])
-            msg = "检测到游戏人机验证弹窗，已立即暂停挂机，请手动完成验证后再点击【继续】。"
-            self._log("WARN", msg)
-            if self.callbacks.on_alert:
-                self.callbacks.on_alert("人机验证提醒", msg)
-            self.pause()
-            self._check_control()
+            self._trigger_verification_pause(frame, verify_hit)
             return
 
         # 2. Accidental Exit Game prompt -> click Cancel
-        exit_hit = self._find_regex_in_items(ocr_list, r"退出游戏|Quit Game|Exit Game")
+        exit_hit = self._find_regex_in_items(ocr_list, r"退出游戏|Quit\s*Game|Exit\s*Game")
         if exit_hit is not None:
-            cancel_hit = self._find_regex_in_items(ocr_list, r"取消|Cancel")
+            cancel_hit = self._find_regex_in_items(ocr_list, r"取消|\bCancel\b")
             if cancel_hit is not None and cancel_hit.center is not None:
                 self.driver.tap(cancel_hit.center[0], cancel_hit.center[1], jitter=3)
                 self._log("WARN", "检测到退出游戏弹窗，已自动点击【取消】。")
@@ -274,63 +496,207 @@ class RoKTaskBot:
                 return
 
         # 3. Network reconnect dialog -> click Reconnect
-        reconn_hit = self._find_regex_in_items(ocr_list, r"重新连接|Reconnect")
+        reconn_hit = self._find_regex_in_items(ocr_list, r"重新连接|\bReconnect\b")
         if reconn_hit is not None and reconn_hit.center is not None:
             self.driver.tap(reconn_hit.center[0], reconn_hit.center[1], jitter=3)
             self._log("WARN", "检测到断线重连提示，已点击【重新连接】。")
             self._sleep(2.0)
 
-    def _dismiss_popups_safely(self, max_taps: int = 2) -> None:
-        """Close stray modal dialogs by tapping top-right blank margin (never Android BACK)."""
+    def _dismiss_popups_safely(self, max_taps: int = 3) -> None:
+        """Close open modals cleanly using detected X button (never blindly tapping top-right shop/events)."""
         for _ in range(max_taps):
             frame = self._capture()
-            items = self._ocr_items(frame, roi_1280=(220, 80, 840, 520))
-            self._check_safety_guards(frame, items)
-            # Only tap close area if a modal title or confirm/cancel dialog looks open
-            if self._find_regex_in_items(items, r"取消|关闭|返回|升级|搜索|队列|任务|联盟|Cancel|Close"):
-                self._tap_ref(*POS_SAFE_CLOSE_TOP_RIGHT, wait_after=0.5)
-            else:
+            state, hit = self.detect_gui_state(frame)
+            if state == "VERIFICATION" and hit is not None:
+                self._trigger_verification_pause(frame, hit)
+                continue
+            if state in ("HOME", "MAP"):
+                # Cleanly on main City or World Map HUD — nothing to close!
                 break
+            if state == "WINDOW" and hit is not None and hit.center is not None:
+                self._emit_frame(frame, [hit])
+                self.driver.tap(hit.center[0], hit.center[1], jitter=3)
+                self._log("INFO", f"检测到弹窗关闭按钮 [X]，已点击关闭 ({hit.center[0]}, {hit.center[1]})。")
+                self._sleep(0.6)
+                continue
 
-    def _ensure_world_map(self) -> bool:
-        """Ensure the game is currently showing the World Map (where tapping (60,540) opens Search)."""
-        # Test if tapping magnifier opens Search panel; if not, toggle Home<->Map at (60,640) and retry
-        self._dismiss_popups_safely(1)
-        self._tap_ref(*POS_MAGNIFIER, wait_after=0.9)
-        frame = self._capture()
-        items = self._ocr_items(frame, roi_1280=(140, 420, 1020, 280))
-        self._check_safety_guards(frame, items)
-        if self._find_regex_in_items(items, r"搜索|Search|野蛮人|Barbarian|农田|Cropland"):
+            # Unknown state: inspect modal OCR before touching anything
+            items = self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
+            self._check_safety_guards(frame, items)
+            close_btn = self._find_regex_in_items(items, r"取消|关闭|\bCancel\b|\bClose\b")
+            if close_btn is not None and close_btn.center is not None:
+                self.driver.tap(close_btn.center[0], close_btn.center[1], jitter=3)
+                self._sleep(0.6)
+                continue
+
+            # If a known game modal is visibly open but X icon changed in a newer patch, tap standard X pos
+            if self._find_regex_in_items(
+                items,
+                r"升级|搜索|队列|任务|联盟|帮助|每日|Quests?|Daily|Alliance|Help|Upgrade|Search|Troops|Queue",
+            ):
+                self._tap_ref(*POS_MODAL_CLOSE_X, wait_after=0.6)
+                continue
+            break
+
+    def _is_search_panel_open(self, frame: np.ndarray) -> bool:
+        if self._match_templates(
+            frame,
+            ("resource_search_button.png", "decreasing_button.png"),
+            threshold=0.72,
+            roi_1280=ROI_SEARCH_PANEL,
+        ) is not None:
             return True
+        items = self._ocr_items(frame, roi_1280=ROI_SEARCH_PANEL)
+        self._check_safety_guards(frame, items)
+        return (
+            self._find_regex_in_items(
+                items,
+                r"(?:搜索|\bSearch\b|野蛮人|Barbarian|农田|Cropland|伐木|Logging|采石|Stone|金矿|Gold)",
+                exclude_pattern=r"Player|玩家",
+            )
+            is not None
+        )
 
-        # We were likely in Home City -> close any accidentally opened city panel, tap (60,640) to go to World Map
-        self._log("INFO", "当前在主城内，正在切换至野外大地图...")
-        self._tap_ref(*POS_SAFE_CLOSE_TOP_RIGHT, wait_after=0.5)
-        self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
-        self._tap_ref(*POS_MAGNIFIER, wait_after=1.0)
-        frame2 = self._capture()
-        items2 = self._ocr_items(frame2, roi_1280=(140, 420, 1020, 280))
-        self._check_safety_guards(frame2, items2)
-        return self._find_regex_in_items(items2, r"搜索|Search|野蛮人|Barbarian|农田|Cropland") is not None
+    def _ensure_home_city(self) -> bool:
+        """Reliably return to Home City using GuiDetector HOME/MAP/WINDOW detection."""
+        for _ in range(4):
+            frame = self._capture()
+            state, hit = self.detect_gui_state(frame)
+            if state == "VERIFICATION" and hit is not None:
+                self._trigger_verification_pause(frame, hit)
+                continue
+            if state == "HOME":
+                return True
+            if state == "WINDOW" and hit is not None and hit.center is not None:
+                self.driver.tap(hit.center[0], hit.center[1], jitter=3)
+                self._sleep(0.6)
+                continue
+            if state == "MAP":
+                self._log("INFO", "检测到当前在野外大地图，正在返回主城...")
+                if hit is not None and hit.center is not None:
+                    self.driver.tap(hit.center[0], hit.center[1], jitter=4)
+                    self._sleep(2.0)
+                else:
+                    self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
+                continue
 
-    def _ensure_home_city(self) -> None:
-        """Switch back to Home City if currently on World Map."""
-        self._dismiss_popups_safely(2)
-        # Check if we see World Map coordinates (X:/Y:) at top-left -> tap (60, 640) to go Home
-        frame = self._capture()
-        top_items = self._ocr_items(frame, roi_1280=(120, 0, 420, 90))
-        if self._find_regex_in_items(top_items, r"X\s*:\s*\d+|Y\s*:\s*\d+|#\d+"):
-            self._log("INFO", "当前在野外大地图，正在返回主城...")
+            # Fallback when icon template didn't match (e.g. heavily customized UI)
+            self._dismiss_popups_safely(1)
+            frame2 = self._capture()
+            top_items = self._ocr_items(frame2, roi_1280=(120, 0, 440, 95))
+            if self._find_regex_in_items(top_items, r"X\s*:\s*\d+|Y\s*:\s*\d+|#\d+"):
+                self._log("INFO", "顶部检测到野外坐标，正在点击左下角返回主城...")
+                self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
+                return True
+            return False
+        return False
+
+    def _ensure_world_map_search_open(self) -> bool:
+        """Ensure we are on World Map and open the Search panel cleanly."""
+        for _ in range(4):
+            frame = self._capture()
+            if self._is_search_panel_open(frame):
+                return True
+
+            state, hit = self.detect_gui_state(frame)
+            if state == "VERIFICATION" and hit is not None:
+                self._trigger_verification_pause(frame, hit)
+                continue
+            if state == "WINDOW" and hit is not None and hit.center is not None:
+                self.driver.tap(hit.center[0], hit.center[1], jitter=3)
+                self._sleep(0.6)
+                continue
+            if state == "HOME":
+                self._log("INFO", "检测到当前在主城，正在切换至野外大地图...")
+                if hit is not None and hit.center is not None:
+                    self.driver.tap(hit.center[0], hit.center[1], jitter=4)
+                    self._sleep(2.0)
+                else:
+                    self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
+                continue
+            if state == "MAP":
+                self._tap_ref(*POS_MAGNIFIER, wait_after=1.0)
+                if self._is_search_panel_open(self._capture()):
+                    return True
+                continue
+
+            # UNKNOWN state fallback: close stray modal, try magnifier, if not open toggle map and retry
+            self._dismiss_popups_safely(1)
+            self._tap_ref(*POS_MAGNIFIER, wait_after=0.9)
+            if self._is_search_panel_open(self._capture()):
+                return True
+            self._log("INFO", "未检测到搜索面板，尝试切换主城/野外大地图后重试...")
+            self._dismiss_popups_safely(1)
             self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
+            self._tap_ref(*POS_MAGNIFIER, wait_after=1.0)
+            return self._is_search_panel_open(self._capture())
+        return False
+
+    def _ensure_bottom_menu_open(self) -> None:
+        """Open bottom-right menu ONLY if it is currently collapsed (uses menu_opened.png)."""
+        frame = self._capture()
+        if self._match_templates(frame, ("menu_opened.png",), threshold=0.74, roi_1280=ROI_MENU_CORNER) is not None:
+            return
+        # Secondary OCR check in case menu icons show labels
+        bottom_items = self._ocr_items(frame, roi_1280=(700, 560, 560, 160))
+        if self._find_regex_in_items(bottom_items, r"联盟|\bAlliance\b"):
+            return
+
+        menu_btn = self._match_templates(
+            frame, ("menu_button.png",), threshold=0.72, roi_1280=ROI_MENU_CORNER
+        )
+        if menu_btn is not None and menu_btn.center is not None:
+            self.driver.tap(menu_btn.center[0], menu_btn.center[1], jitter=4)
+            self._sleep(0.8)
+        else:
+            self._tap_ref(*POS_MENU_TOGGLE, wait_after=0.8)
+
+    def _step_down_search_level(
+        self,
+        frame: np.ndarray,
+        last_search_hit: Optional[MatchResult],
+        tab_pos: tuple[int, int],
+    ) -> None:
+        """Tap the level minus (-) button using decreasing_button.png template with smart fallback."""
+        dec_hit = self._match_templates(
+            frame, ("decreasing_button.png",), threshold=0.72, roi_1280=ROI_SEARCH_PANEL
+        )
+        if dec_hit is not None and dec_hit.center is not None:
+            self._emit_frame(frame, [dec_hit])
+            self.driver.tap(dec_hit.center[0], dec_hit.center[1], jitter=3)
+            self._sleep(0.45)
+            return
+        if last_search_hit is not None and last_search_hit.center is not None:
+            h, w = frame.shape[:2]
+            dx = int(round(115 * w / float(REF_W)))
+            dy = int(round(48 * h / float(REF_H)))
+            self.driver.tap(max(10, last_search_hit.center[0] - dx), max(10, last_search_hit.center[1] - dy), jitter=3)
+            self._sleep(0.45)
+            return
+        self._tap_ref(tab_pos[0] - 95, 535, wait_after=0.45)
+
+    def _is_all_armies_busy(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> bool:
+        if self._match_templates(
+            frame, ("AllArmiesBusy1.png", "AllArmiesBusy2.png"), threshold=0.72
+        ) is not None:
+            return True
+        ocr_list = items if items is not None else self._ocr_items(frame, roi_1280=(260, 100, 980, 560))
+        self._check_safety_guards(frame, ocr_list)
+        return (
+            self._find_regex_in_items(
+                ocr_list, r"队列已满|所有部队|All.*Busy|No.*Available|Max.*March|0/\d+\s*队列"
+            )
+            is not None
+        )
 
     # =========================================================================
-    # High-Level Tasks (Zero Screenshots Needed!)
+    # High-Level Tasks
     # =========================================================================
 
     def task_tutorial(self, max_steps: int = 25) -> None:
-        """Zero-screenshot newbie tutorial handler: bilingual button OCR + Spotlight dark-mask detection."""
+        """Zero-screenshot newbie tutorial handler: bilingual relaxed OCR + Spotlight dark-mask detection."""
         self._set_task("自动过新手教程")
-        self._log("INFO", ">>> 开始任务：自动过新手教程（零截图模式）")
+        self._log("INFO", ">>> 开始任务：自动过新手教程")
         idle_streak = 0
         for _ in range(max_steps):
             frame = self._capture()
@@ -338,12 +704,13 @@ class RoKTaskBot:
             self._check_safety_guards(frame, items)
 
             # 1. Skip cutscene
-            hit = self._find_regex_in_items(items, r"跳过|Skip")
+            hit = self._find_regex_in_items(items, r"跳过|\bSkip\b")
             if hit is None:
                 # 2. Generic tutorial action buttons
                 hit = self._find_regex_in_items(
                     items,
-                    r"^(领取|确定|确认|继续|前往|建造|升级|免费|开始|完成|Claim|Confirm|Continue|Go|Build|Upgrade|Free|Start)$",
+                    r"(?:领取|确定|确认|继续|前往|建造|升级|免费|开始|完成|"
+                    r"\bClaim\b|\bConfirm\b|\bContinue\b|\bGo\b|\bBuild\b|\bUpgrade\b|\bFree\b|\bStart\b)",
                 )
             if hit is not None and hit.center is not None:
                 self._emit_frame(frame, [hit])
@@ -370,7 +737,7 @@ class RoKTaskBot:
             self._sleep(0.8)
 
     def task_gather_resource(self) -> int:
-        """Search and dispatch gathering troops using proven 1280x720 RoK search panel layout + OCR."""
+        """Search and dispatch gathering troops using GuiDetector + hybrid template/OCR + fallbacks."""
         self._set_task("自动野外采集")
         self._log("INFO", f">>> 开始任务：自动野外采集（计划派出 {self.config.gather_rounds} 队）")
 
@@ -393,86 +760,115 @@ class RoKTaskBot:
             res_name, tab_pos = resource_tabs.get(res_key, ("农田/粮食", POS_TAB_FOOD))
             self._log("INFO", f"[野外采集 第{r + 1}/{self.config.gather_rounds}队] 正在搜索【{res_name}】...")
 
-            if not self._ensure_world_map():
+            if not self._ensure_world_map_search_open():
                 self._log("WARN", "[野外采集] 未能打开野外搜索面板，跳过本轮。")
                 break
 
             # Select resource tab on bottom bar (450/640/830/1030, 640)
             self._tap_ref(*tab_pos, wait_after=0.6)
 
-            # Tap OCR "搜索 / Search" button (if still visible after tap, resource level not found -> step down)
+            # Tap Search button (template `resource_search_button.png` OR relaxed OCR)
             searched = False
-            for attempt in range(3):
-                hit = self._find_and_tap_text(
-                    r"^(搜索|Search)$",
-                    roi_1280=(140, 420, 1000, 250),
+            for attempt in range(4):
+                search_hit = self._find_and_tap_button(
+                    ocr_pattern=r"(?:搜索|\bSearch\b)",
+                    exclude_pattern=r"Player|玩家|Alliance|联盟",
+                    templates=("resource_search_button.png",),
+                    tpl_threshold=0.72,
+                    roi_1280=ROI_SEARCH_PANEL,
                     timeout=2.5,
                     wait_after=1.8,
                     label="搜索",
                 )
-                if hit is None:
+                if search_hit is None:
                     break
-                # Check if Search panel closed (= node found!)
                 after_frame = self._capture()
-                still_open = self._find_regex_in_items(
-                    self._ocr_items(after_frame, roi_1280=(140, 420, 1000, 250)),
-                    r"^(搜索|Search)$",
-                )
-                if still_open is None:
+                if not self._is_search_panel_open(after_frame):
                     searched = True
                     break
-                # Panel stayed open -> tap level minus button (to the left of search slider)
-                self._log("WARN", f"[野外采集] 当前等级未搜到【{res_name}】，尝试降级重试 ({attempt + 1}/3)...")
-                self._tap_ref(tab_pos[0] - 95, 535, wait_after=0.4)
+                self._log("WARN", f"[野外采集] 当前等级未搜到【{res_name}】，降级重试 ({attempt + 1}/4)...")
+                self._step_down_search_level(after_frame, search_hit, tab_pos)
 
             if not searched:
-                self._dismiss_popups_safely(1)
+                self._dismiss_popups_safely(2)
                 continue
 
             # Tap map center (640, 320) to open the found resource node popup
             self._tap_ref(*POS_MAP_CENTER, wait_after=1.0)
 
-            # Tap "采集 / Gather"
-            gather_hit = self._find_and_tap_text(
-                r"^(采集|Gather)$",
-                roi_1280=(480, 280, 680, 400),
+            # Check if all armies are already busy before tapping Gather
+            frame_node = self._capture()
+            node_items = self._ocr_items(frame_node, roi_1280=(260, 100, 980, 560))
+            if self._is_all_armies_busy(frame_node, node_items):
+                self._log("INFO", "[野外采集] 所有出征队列已满，结束本轮采集。")
+                self._dismiss_popups_safely(2)
+                break
+
+            node_popup_open = (
+                self._find_regex_in_items(
+                    node_items,
+                    r"Lv\.?\s*\d+|Level|Resource|Remaining|Cropland|Logging|Stone|Gold|农田|伐木|采石|金矿|资源|剩余|采集|Gather",
+                )
+                is not None
+            )
+
+            # Tap "Gather / 采集" (template + relaxed OCR + proven fallback (950, 500) when popup is open)
+            gather_hit = self._find_and_tap_button(
+                ocr_pattern=r"(?:采集|\bGather\b)",
+                templates=("resource_gather_button.png", "resource_gather_button_new.png"),
+                tpl_threshold=0.70,
+                roi_1280=ROI_NODE_ACTION,
                 timeout=3.0,
-                wait_after=1.0,
+                wait_after=1.2,
                 label="采集",
+                fallback_pos=POS_FALLBACK_GATHER if node_popup_open else None,
             )
             if gather_hit is None:
-                self._log("WARN", "[野外采集] 未检测到【采集】按钮（可能被占领或点偏），尝试下一轮。")
+                self._log("WARN", "[野外采集] 未检测到【采集/Gather】按钮（可能被占领或点偏），尝试下一轮。")
                 continue
 
-            # Check if queues are full before clicking New Troops
+            # Check busy again after Gather click
             frame_troop = self._capture()
-            troop_items = self._ocr_items(frame_troop, roi_1280=(260, 100, 980, 560))
-            self._check_safety_guards(frame_troop, troop_items)
-            if self._find_regex_in_items(troop_items, r"队列已满|所有部队|No Available|Max March"):
+            troop_items = self._ocr_items(frame_troop, roi_1280=(260, 60, 980, 600))
+            if self._is_all_armies_busy(frame_troop, troop_items):
                 self._log("INFO", "[野外采集] 出征队列已满，结束本轮采集。")
                 self._dismiss_popups_safely(2)
                 break
 
-            # Tap "创建部队 / New Troops"
-            new_troop = self._find_and_tap_text(
-                r"创建部队|New Troops",
-                roi_1280=(760, 110, 500, 300),
+            # Only allow fallback coordinate for New Troops if dispatch panel header is visible
+            dispatch_visible = (
+                self._find_regex_in_items(troop_items, r"Dispatch|派遣|出征|选择部队|New\s*Troops?|创建部队")
+                is not None
+            )
+            new_troop = self._find_and_tap_button(
+                ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
+                templates=("new_troops_button.png", "new_troops_button_new.png"),
+                tpl_threshold=0.70,
+                roi_1280=ROI_NEW_TROOPS,
                 timeout=3.0,
-                wait_after=1.0,
+                wait_after=1.1,
                 label="创建部队",
+                fallback_pos=POS_FALLBACK_NEW_TROOPS if dispatch_visible else None,
             )
             if new_troop is None:
-                self._log("INFO", "[野外采集] 未检测到【创建部队】（可能队列已满），结束本轮采集。")
+                if gather_hit.label.startswith("fallback:"):
+                    self._log("WARN", "[野外采集] 兜底点击采集后未打开派兵页，尝试下一轮。")
+                    self._dismiss_popups_safely(1)
+                    continue
+                self._log("INFO", "[野外采集] 未检测到【创建部队/New Troops】（可能队列已满），结束本轮采集。")
                 self._dismiss_popups_safely(2)
                 break
 
-            # Tap "行军 / 出征 / March"
-            march = self._find_and_tap_text(
-                r"行军|出征|March",
-                roi_1280=(740, 500, 520, 200),
+            # Tap "March / 行军 / 出征" (template + relaxed OCR + fallback (960, 620))
+            march = self._find_and_tap_button(
+                ocr_pattern=r"(?:行军|出征|出发|\bMarch\b)",
+                templates=("troops_match_button.png",),
+                tpl_threshold=0.72,
+                roi_1280=ROI_MARCH_BTN,
                 timeout=3.0,
                 wait_after=1.2,
                 label="行军",
+                fallback_pos=POS_FALLBACK_MARCH,
             )
             if march is not None:
                 dispatched += 1
@@ -482,7 +878,7 @@ class RoKTaskBot:
         return dispatched
 
     def task_attack_barbarians(self) -> int:
-        """Search and attack barbarians using proven 1280x720 RoK layout + OCR."""
+        """Search and attack barbarians using GuiDetector + hybrid template/OCR + AP check."""
         self._set_task("自动攻打野蛮人")
         self._log("INFO", f">>> 开始任务：自动攻打野蛮人（计划 {self.config.barbarian_rounds} 轮）")
         dispatched = 0
@@ -491,68 +887,94 @@ class RoKTaskBot:
             self._check_control()
             self._log("INFO", f"[打野蛮人 第{r + 1}/{self.config.barbarian_rounds}轮] 搜索野蛮人...")
 
-            if not self._ensure_world_map():
+            if not self._ensure_world_map_search_open():
                 self._log("WARN", "[打野蛮人] 未能打开野外搜索面板，跳过本轮。")
                 break
 
             # Tap Barbarians tab at (255, 640)
             self._tap_ref(*POS_TAB_BARBARIAN, wait_after=0.6)
 
-            hit = self._find_and_tap_text(
-                r"^(搜索|Search)$",
-                roi_1280=(140, 420, 1000, 250),
-                timeout=2.5,
-                wait_after=1.8,
-                label="搜索野蛮人",
-            )
-            if hit is None:
-                self._dismiss_popups_safely(1)
+            searched = False
+            for attempt in range(3):
+                search_hit = self._find_and_tap_button(
+                    ocr_pattern=r"(?:搜索|\bSearch\b)",
+                    exclude_pattern=r"Player|玩家|Alliance|联盟",
+                    templates=("resource_search_button.png",),
+                    tpl_threshold=0.72,
+                    roi_1280=ROI_SEARCH_PANEL,
+                    timeout=2.5,
+                    wait_after=1.8,
+                    label="搜索野蛮人",
+                )
+                if search_hit is None:
+                    break
+                after_frame = self._capture()
+                if not self._is_search_panel_open(after_frame):
+                    searched = True
+                    break
+                self._log("WARN", f"[打野蛮人] 当前等级未搜到野蛮人，降级重试 ({attempt + 1}/3)...")
+                self._step_down_search_level(after_frame, search_hit, POS_TAB_BARBARIAN)
+
+            if not searched:
+                self._dismiss_popups_safely(2)
                 continue
 
             # Tap map center (640, 320) to select the barbarian
             self._tap_ref(*POS_MAP_CENTER, wait_after=1.0)
 
-            # Tap "攻击 / Attack"
-            atk = self._find_and_tap_text(
-                r"^(攻击|Attack)$",
-                roi_1280=(480, 280, 680, 400),
+            # Tap "Attack / 攻击"
+            atk = self._find_and_tap_button(
+                ocr_pattern=r"(?:攻击|\bAttack\b)",
+                templates=("attack_button.png",),
+                tpl_threshold=0.72,
+                roi_1280=ROI_NODE_ACTION,
                 timeout=3.0,
-                wait_after=1.0,
+                wait_after=1.1,
                 label="攻击",
             )
             if atk is None:
-                self._log("WARN", "[打野蛮人] 未检测到【攻击】按钮，尝试下一轮。")
+                self._log("WARN", "[打野蛮人] 未检测到【攻击/Attack】按钮，尝试下一轮。")
                 continue
 
             # Check insufficient AP / action points
             frame_chk = self._capture()
-            chk_items = self._ocr_items(frame_chk, roi_1280=(240, 120, 820, 480))
+            chk_items = self._ocr_items(frame_chk, roi_1280=(220, 100, 860, 500))
             self._check_safety_guards(frame_chk, chk_items)
-            if self._find_regex_in_items(chk_items, r"行动力不足|补充行动力|Insufficient Action"):
+            if self._find_regex_in_items(chk_items, r"行动力不足|补充行动力|Insufficient\s*Action|Not\s*Enough\s*AP"):
                 self._log("WARN", "[打野蛮人] 行动力不足，结束本轮打野。")
                 self._dismiss_popups_safely(2)
                 break
 
-            # Tap "创建部队 / New Troops"
-            new_troop = self._find_and_tap_text(
-                r"创建部队|New Troops",
-                roi_1280=(760, 110, 500, 300),
-                timeout=3.0,
-                wait_after=1.0,
-                label="创建部队",
-            )
-            if new_troop is None:
-                self._log("INFO", "[打野蛮人] 未检测到【创建部队】（可能队列已满），结束本轮。")
+            if self._is_all_armies_busy(frame_chk, chk_items):
+                self._log("INFO", "[打野蛮人] 出征队列已满，结束本轮打野。")
                 self._dismiss_popups_safely(2)
                 break
 
-            # Tap "行军 / 出征 / March"
-            march = self._find_and_tap_text(
-                r"行军|出征|March",
-                roi_1280=(740, 500, 520, 200),
+            # Tap "New Troops / 创建部队"
+            new_troop = self._find_and_tap_button(
+                ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
+                templates=("new_troops_button.png", "new_troops_button_new.png"),
+                tpl_threshold=0.72,
+                roi_1280=ROI_NEW_TROOPS,
+                timeout=3.0,
+                wait_after=1.1,
+                label="创建部队",
+            )
+            if new_troop is None:
+                self._log("INFO", "[打野蛮人] 未检测到【创建部队/New Troops】（可能队列已满），结束本轮。")
+                self._dismiss_popups_safely(2)
+                break
+
+            # Tap "March / 行军 / 出征"
+            march = self._find_and_tap_button(
+                ocr_pattern=r"(?:行军|出征|出发|\bMarch\b)",
+                templates=("troops_match_button.png",),
+                tpl_threshold=0.72,
+                roi_1280=ROI_MARCH_BTN,
                 timeout=3.0,
                 wait_after=1.2,
                 label="行军",
+                fallback_pos=POS_FALLBACK_MARCH,
             )
             if march is not None:
                 dispatched += 1
@@ -574,26 +996,25 @@ class RoKTaskBot:
             self._check_safety_guards(frame, items)
 
             # 1. Always click Free speedup first if visible
-            free_hit = self._find_regex_in_items(items, r"免费|Free")
+            free_hit = self._find_regex_in_items(items, r"免费|\bFree\b")
             if free_hit is not None and free_hit.center is not None:
                 self.driver.tap(free_hit.center[0], free_hit.center[1], jitter=4)
-                self._log("SUCCESS", "[建筑升级] 点击【免费】立即完成建造！")
+                self._log("SUCCESS", "[建筑升级] 点击【免费/Free】立即完成建造！")
                 self._sleep(1.0)
                 continue
 
-            # 2. If Upgrade panel isn't open yet, check left Quest/Task shortcut (45, 170) to jump to next building
-            if self._find_regex_in_items(items, r"^(升级|Upgrade)$") is None:
-                self._tap_ref(*POS_QUEST_ICON, wait_after=1.0)
-                # Look for "前往 / Go" inside main quests that points to a building upgrade
-                go_q = self._find_and_tap_text(
-                    r"^(前往|Go)$",
+            # 2. If Upgrade panel isn't open yet, check left Quest shortcut (45, 170) to jump to next building
+            if self._find_regex_in_items(items, r"(?:升级|\bUpgrade\b)") is None:
+                self._tap_ref(*POS_QUEST_ICON, wait_after=1.1)
+                go_q = self._find_and_tap_button(
+                    ocr_pattern=r"(?:前往|\bGo\b)",
                     roi_1280=(700, 140, 480, 480),
                     timeout=2.0,
                     wait_after=1.4,
                     label="任务前往",
                 )
                 if go_q is None:
-                    self._dismiss_popups_safely(1)
+                    self._dismiss_popups_safely(2)
                     break
 
             # 3. Inspect opened building / upgrade panel with prerequisite intelligence
@@ -603,27 +1024,28 @@ class RoKTaskBot:
                 self._check_safety_guards(frame2, items2)
 
                 # Priority A: Free completion
-                f_hit = self._find_regex_in_items(items2, r"免费|Free")
+                f_hit = self._find_regex_in_items(items2, r"免费|\bFree\b")
                 if f_hit is not None and f_hit.center is not None:
                     self.driver.tap(f_hit.center[0], f_hit.center[1], jitter=4)
-                    self._log("SUCCESS", "[建筑升级] 点击【免费】完成前置建造！")
+                    self._log("SUCCESS", "[建筑升级] 点击【免费/Free】完成前置建造！")
                     self._sleep(1.0)
                     continue
 
                 # Priority B: Missing prerequisite ("前往 / Go") -> jump to prerequisite building!
-                prereq_items = self._filter_items_in_roi(frame2, items2, roi_1280=(720, 170, 460, 380))
-                go_hit = self._find_regex_in_items(prereq_items, r"^(前往|Go)$")
+                prereq_items = self._filter_items_in_roi(frame2, items2, roi_1280=(700, 150, 500, 420))
+                go_hit = self._find_regex_in_items(prereq_items, r"(?:前往|\bGo\b)")
                 if go_hit is not None and go_hit.center is not None:
                     self._emit_frame(frame2, [go_hit])
                     self.driver.tap(go_hit.center[0], go_hit.center[1], jitter=4)
-                    self._log("INFO", "[建筑升级] 检测到前置建筑未达标，点击【前往】跳转前置建筑...")
+                    self._log("INFO", "[建筑升级] 检测到前置建筑未达标，点击【前往/Go】跳转前置建筑...")
                     self._sleep(1.4)
                     continue
 
                 # Priority C: Prerequisite currently upgrading / builder queue full / insufficient resources -> gracefully skip!
-                busy_items = self._filter_items_in_roi(frame2, items2, roi_1280=(500, 160, 700, 490))
+                busy_items = self._filter_items_in_roi(frame2, items2, roi_1280=(480, 150, 740, 520))
                 busy_hit = self._find_regex_in_items(
-                    busy_items, r"升级中|建造中|队列已满|资源不足|加速|Speedup|Upgrading|Queue Full"
+                    busy_items,
+                    r"升级中|建造中|队列已满|资源不足|加速|Speed\s*Up|Upgrading|Building|Queue\s*Full|Insufficient",
                 )
                 if busy_hit is not None:
                     self._log(
@@ -635,17 +1057,17 @@ class RoKTaskBot:
 
                 # Priority D: All prerequisites met -> click Upgrade!
                 upg_items = self._filter_items_in_roi(frame2, items2, roi_1280=(260, 340, 880, 360))
-                upg_hit = self._find_regex_in_items(upg_items, r"^(升级|Upgrade)$")
+                upg_hit = self._find_regex_in_items(upg_items, r"(?:升级|\bUpgrade\b)")
                 if upg_hit is not None and upg_hit.center is not None:
                     self._emit_frame(frame2, [upg_hit])
                     self.driver.tap(upg_hit.center[0], upg_hit.center[1], jitter=4)
-                    self._log("SUCCESS", "[建筑升级] 所有前置满足，已点击【升级】！")
+                    self._log("SUCCESS", "[建筑升级] 所有前置满足，已点击【升级/Upgrade】！")
                     upgraded_any = True
                     self._sleep(1.2)
                     break
                 break
 
-        self._dismiss_popups_safely(1)
+        self._dismiss_popups_safely(2)
         return upgraded_any
 
     def task_claim_quests(self) -> int:
@@ -655,13 +1077,15 @@ class RoKTaskBot:
         self._ensure_home_city()
         claimed = 0
 
-        self._tap_ref(*POS_QUEST_ICON, wait_after=1.2)
+        self._tap_ref(*POS_QUEST_ICON, wait_after=1.4)
         for tab_name, tab_pos in [("主线/支线任务", POS_QUEST_TAB_MAIN), ("每日目标", POS_QUEST_TAB_DAILY)]:
             self._tap_ref(*tab_pos, wait_after=0.7)
-            for _ in range(8):
-                hit = self._find_and_tap_text(
-                    r"^(领取|Claim)$",
-                    roi_1280=(740, 140, 440, 520),
+            for _ in range(10):
+                hit = self._find_and_tap_button(
+                    ocr_pattern=r"(?:领取|\bClaim\b)",
+                    templates=("quests_claim_button.png",),
+                    tpl_threshold=0.76,
+                    roi_1280=(720, 130, 480, 540),
                     timeout=1.2,
                     wait_after=0.5,
                     label=f"{tab_name}-领取",
@@ -674,34 +1098,31 @@ class RoKTaskBot:
         for cx, cy in POS_DAILY_CHESTS:
             self._tap_ref(cx, cy, wait_after=0.35, jitter=3)
 
-        self._dismiss_popups_safely(2)
+        self._dismiss_popups_safely(3)
         self._log("INFO", f"[任务领取] 本轮共领取 {claimed} 项任务奖励。")
         return claimed
 
     def task_alliance_help(self) -> None:
-        """Open Alliance panel and tap Help All."""
+        """Open Alliance panel cleanly using menu_opened.png detection and tap Help All."""
         self._set_task("自动联盟帮助")
         self._log("INFO", ">>> 开始任务：自动联盟帮助")
         self._ensure_home_city()
+        self._ensure_bottom_menu_open()
 
-        # Check if Alliance button is already visible, otherwise expand bottom-right menu
-        frame = self._capture()
-        if self._find_regex_in_items(self._ocr_items(frame, roi_1280=(700, 560, 560, 160)), r"联盟|Alliance") is None:
-            self._tap_ref(*POS_MENU_TOGGLE, wait_after=0.8)
+        self._tap_ref(*POS_ALLIANCE_BTN, wait_after=1.6)
+        self._tap_ref(*POS_ALLIANCE_HELP_ENTRY, wait_after=1.1)
 
-        self._tap_ref(*POS_ALLIANCE_BTN, wait_after=1.4)
-        self._tap_ref(*POS_ALLIANCE_HELP_ENTRY, wait_after=1.0)
-        # Prefer OCR "帮助 / Help" button, fallback to proven (650, 650)
-        hit = self._find_and_tap_text(
-            r"帮助|Help",
-            roi_1280=(420, 560, 440, 140),
+        self._find_and_tap_button(
+            ocr_pattern=r"(?:帮助|\bHelp\b)",
+            templates=("alliance_help_button.png",),
+            tpl_threshold=0.74,
+            roi_1280=(400, 540, 480, 170),
             timeout=1.8,
             wait_after=0.6,
             label="一键帮助",
+            fallback_pos=POS_ALLIANCE_HELP_ALL,
         )
-        if hit is None:
-            self._tap_ref(*POS_ALLIANCE_HELP_ALL, wait_after=0.5)
-        self._dismiss_popups_safely(2)
+        self._dismiss_popups_safely(3)
 
     # =========================================================================
     # Main Loop
