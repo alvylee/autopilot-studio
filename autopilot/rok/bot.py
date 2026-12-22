@@ -2486,47 +2486,40 @@ class RoKTaskBot:
         return False
 
     def _find_blue_hex_research(self, frame: np.ndarray) -> Optional[MatchResult]:
-        """Find the blue hexagon (white flask) Research button in the bottom building action bar."""
+        """Locate the pale-blue hexagon (flask) Research button.
+
+        The ring buttons float around the selected building (mid-screen, NOT necessarily in the
+        bottom bar) as evenly spaced hexagons: [Info(i)] [green Upgrade] [blue Flask]. The flask
+        is pale/low-saturation, so anchor on the reliable green Upgrade hexagon and step one
+        button pitch to the right, then verify the patch looks like a light-blue hexagon.
+        """
         import cv2
 
         if frame is None or frame.ndim != 3:
             return None
+        green = self._find_green_hex_upgrade(frame, roi_1280=(0, 100, 1280, 620))
+        if green is None or green.rect is None:
+            return None
         h, w = frame.shape[:2]
-        roi = self._scale_roi(frame, (140, 470, 1000, 250))
-        rx, ry = max(0, roi.x), max(0, roi.y)
-        rw, rh = min(w - rx, roi.w), min(h - ry, roi.h)
-        if rw < 10 or rh < 10:
+        g = green.rect
+        sc = min(w / float(REF_W), h / float(REF_H))
+        pitch = int(round(135 * sc))  # fixed button pitch (detector may only catch the inner arrow)
+        cx = g.x + g.w // 2 + pitch
+        cy = g.y + g.h // 2
+        half = int(round(42 * sc))
+        x0, x1 = cx - half, cx + half
+        y0, y1 = cy - half, cy + half
+        if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
             return None
-        sub = frame[ry : ry + rh, rx : rx + rw]
-        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-        blue = cv2.inRange(hsv, (95, 110, 90), (125, 255, 255))
-        blue = cv2.morphologyEx(blue, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        bright = cv2.inRange(hsv, (0, 0, 190), (179, 90, 255))
-        s = min(w / float(REF_W), h / float(REF_H))
-        contours, _ = cv2.findContours(blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        best, best_score = None, 0.0
-        for cnt in contours:
-            x, y, cw, ch = cv2.boundingRect(cnt)
-            if not (28 * s <= cw <= 140 * s and 28 * s <= ch <= 140 * s):
-                continue
-            if not 0.7 <= cw / float(ch) <= 1.4:
-                continue
-            fill = cv2.contourArea(cnt) / float(cw * ch)
-            inner = bright[y + ch // 5 : y + ch - ch // 5, x + cw // 5 : x + cw - cw // 5]
-            white = float(inner.mean()) / 255.0 if inner.size else 0.0
-            if fill < 0.45 or white < 0.04:
-                continue
-            score = fill + white
-            if score > best_score:
-                best_score = score
-                best = (rx + x + cw // 2, ry + y + ch // 2, cw, ch)
-        if best is None:
+        patch = frame[y0:y1, x0:x1]
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        bluish = cv2.inRange(hsv, (90, 25, 120), (130, 255, 255))
+        if cv2.countNonZero(bluish) / float(bluish.size) < 0.25:
             return None
-        cx, cy, cw, ch = best
         return MatchResult(
             found=True,
-            rect=Rect(cx - cw // 2, cy - ch // 2, cw, ch),
-            confidence=float(min(1.0, 0.5 + best_score / 4.0)),
+            rect=Rect(cx - half, cy - half, 2 * half, 2 * half),
+            confidence=0.7,
             text="",
             label="蓝色六边形研究按钮",
         )

@@ -1450,3 +1450,14 @@ def test_upgrade_hybrid_auto_scan_fills_queues_and_closes_stray_popup(monkeypatc
 
 
 
+
+
+def test_find_blue_flask_hex_in_real_academy_ring_screenshot():
+    import cv2
+    from pathlib import Path
+
+    frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "academy_ring.png"))
+    bot = RoKTaskBot.__new__(RoKTaskBot)
+    hit = bot._find_blue_hex_research(frame)
+    assert hit is not None and hit.center is not None
+    assert abs(hit.center[0] - 656) <= 20 and abs(hit.center[1] - 402) <= 20
