@@ -163,10 +163,10 @@ class ScreenCanvas(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#0D1017"))
+        painter.fillRect(self.rect(), QColor("#F1F5F9"))
 
         if self._pixmap is None or self._pixmap.isNull():
-            painter.setPen(QColor("#64748B"))
+            painter.setPen(QColor("#475569"))
             painter.setFont(QFont("Microsoft YaHei UI", 12))
             painter.drawText(
                 self.rect(),
@@ -182,7 +182,7 @@ class ScreenCanvas(QWidget):
         if self._mode == "record":
             painter.setPen(QPen(QColor("#EF4444"), 3))
         else:
-            painter.setPen(QPen(QColor("#334155"), 1))
+            painter.setPen(QPen(QColor("#CBD5E1"), 1))
         painter.drawRect(self._draw_rect)
 
         # Draw Android UI hierarchy overlay when in inspect_ui mode

@@ -76,11 +76,11 @@ def run_gui(initial_file: Path | None = None) -> int:
     from PySide6.QtWidgets import QApplication
 
     from autopilot.ui.main_window import MainWindow
-    from autopilot.ui.theme import DARK_STYLESHEET
+    from autopilot.ui.theme import LIGHT_STYLESHEET
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setStyleSheet(DARK_STYLESHEET)
+    app.setStyleSheet(LIGHT_STYLESHEET)
 
     window = MainWindow(base_dir=BASE_DIR, initial_file=initial_file)
     window.show()

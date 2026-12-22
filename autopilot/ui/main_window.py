@@ -151,7 +151,7 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
         self._simple_title_lbl = QLabel(f"  {__app_name__} · 万国觉醒一键任务中心（MuMu 模拟器）")
-        self._simple_title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
+        self._simple_title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #0F172A; background: transparent;")
         self._act_simple_title = tb.addWidget(self._simple_title_lbl)
 
         # Pro-mode toolbar widgets (hidden in Simple Mode to keep UI clutter-free)
@@ -499,13 +499,13 @@ class MainWindow(QMainWindow):
         # Guided crop banner (shown prominently during 1-click guided cropping / teach-a-button)
         self._guide_banner = QFrame()
         self._guide_banner.setStyleSheet(
-            "QFrame { background-color: #1E3A8A; border: 1px solid #60A5FA; border-radius: 6px; }"
+            "QFrame { background-color: #2563EB; border: 1px solid #1D4ED8; border-radius: 6px; }"
         )
         gb_lay = QHBoxLayout(self._guide_banner)
         gb_lay.setContentsMargins(10, 6, 10, 6)
         self._guide_banner_lbl = QLabel("")
         self._guide_banner_lbl.setWordWrap(True)
-        self._guide_banner_lbl.setStyleSheet("color: #FFFFFF; font-weight: 700; font-size: 13px; border: none;")
+        self._guide_banner_lbl.setStyleSheet("color: #FFFFFF; font-weight: 700; font-size: 13px; border: none; background: transparent;")
         btn_cancel_guide = QPushButton("取消框选")
         btn_cancel_guide.clicked.connect(self._cancel_guided_crop)
         gb_lay.addWidget(self._guide_banner_lbl, 1)
@@ -533,7 +533,7 @@ class MainWindow(QMainWindow):
         self._color_lbl = QLabel("#000000")
         self._res_lbl = QLabel("分辨率: -")
         self._mode_hint_lbl = QLabel("当前模式: 实时点击（点击屏幕即可控制设备）")
-        self._mode_hint_lbl.setStyleSheet("color: #93C5FD;")
+        self._mode_hint_lbl.setStyleSheet("color: #1D4ED8; font-weight: 600;")
 
         info_row.addWidget(self._coord_lbl)
         info_row.addSpacing(10)
@@ -640,7 +640,7 @@ class MainWindow(QMainWindow):
         if first_adb < 0:
             self._simple_panel.set_live_hint(
                 "未自动检测到 MuMu，请确认 MuMu 已启动并开启 ADB 调试，或点上方【手动填端口 / 选 adb】。",
-                color="#FBBF24",
+                color="#B45309",
             )
             return
 
@@ -652,7 +652,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.refresh_template_statuses()
         self._simple_panel.set_live_hint(
             "MuMu 已连接！勾选第 2 步任务后直接点绿色按钮即可全自动循环（无需手动截图）。",
-            color="#34D399",
+            color="#047857",
         )
 
     def _quick_connect_demo(self) -> None:
@@ -665,7 +665,7 @@ class MainWindow(QMainWindow):
             self._load_scene_file(demo_wf)
         self._simple_panel.set_live_hint(
             "已切到内置演示模拟器！点绿色按钮可测试任务调度，或切到【专业模式】体验完整演示。",
-            color="#93C5FD",
+            color="#1D4ED8",
         )
 
     def _start_guided_crop(self, slot_id: str, rel_path: str, prompt_text: str) -> None:
@@ -767,7 +767,7 @@ class MainWindow(QMainWindow):
         self._auto_refresh_cb.setChecked(True)
 
         self._guide_banner.setStyleSheet(
-            "QFrame { background-color: #7F1D1D; border: 1px solid #F87171; border-radius: 6px; }"
+            "QFrame { background-color: #DC2626; border: 1px solid #B91C1C; border-radius: 6px; }"
         )
         self._guide_banner_lbl.setText(
             "🔴 示范录制进行中 — 请直接在下方游戏画面上操作（点击或滑动），做完后点左侧绿色【结束录制并保存】！"
@@ -776,7 +776,7 @@ class MainWindow(QMainWindow):
         self._set_canvas_mode("record")
         self._simple_panel.set_recording_state(True, step_count=0)
         self._simple_panel.update_recorded_steps([])
-        self._simple_panel.set_live_hint("正在示范录制：你在右边点每一步，软件会自动学习文字或图标。", color="#FCA5A5")
+        self._simple_panel.set_live_hint("正在示范录制：你在右边点每一步，软件会自动学习文字或图标。", color="#B91C1C")
         self._append_log("INFO", "开始示范录制：请在右侧画面上完整演示一遍操作流程。")
 
     def _on_canvas_record_tap(self, x: int, y: int) -> None:
@@ -828,7 +828,7 @@ class MainWindow(QMainWindow):
         self._is_recording = False
         self._guide_banner.setVisible(False)
         self._guide_banner.setStyleSheet(
-            "QFrame { background-color: #1E3A8A; border: 1px solid #60A5FA; border-radius: 6px; }"
+            "QFrame { background-color: #2563EB; border: 1px solid #1D4ED8; border-radius: 6px; }"
         )
         self._set_canvas_mode("browse")
         self._simple_panel.set_recording_state(False)
@@ -836,7 +836,7 @@ class MainWindow(QMainWindow):
     def _cancel_demonstration_recording(self) -> None:
         self._recorder.reset()
         self._stop_recording_ui()
-        self._simple_panel.set_live_hint("已取消示范录制。", color="#94A3B8")
+        self._simple_panel.set_live_hint("已取消示范录制。", color="#475569")
         self._append_log("WARN", "已取消本次示范录制。")
 
     def _finish_demonstration_recording(self) -> None:
@@ -870,7 +870,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.refresh_recorded_tasks(select_path=str(out_path))
         self._simple_panel.set_live_hint(
             f"✓ 已学会【{name.strip()}】（共 {len(self._recorder.actions)} 步）！点击左侧【▶ 回放录制】即可自动循环运行！",
-            color="#34D399",
+            color="#047857",
         )
         self._append_log("SUCCESS", f"示范录制已保存: {out_path.name}（共 {len(self._recorder.actions)} 步）")
 
@@ -906,7 +906,7 @@ class MainWindow(QMainWindow):
         self._rebuild_step_tree()
         self._simple_panel.set_live_hint(
             f"正在回放录制任务【{raw_wf.name}】（{'无限循环' if loop_count <= 0 else f'{loop_count} 次'}）...",
-            color="#34D399",
+            color="#047857",
         )
         self._launch_workflow_worker(workflow=run_wf)
 
@@ -1173,7 +1173,7 @@ class MainWindow(QMainWindow):
             total = len(all_positions)
             self._simple_panel.set_live_hint(
                 f"✓ 已{action_word}升级建筑 #{slot_num} ({ref_x}, {ref_y})，当前共 {total} 座；可继续点【+ 添加升级建筑】添加学院/城墙/兵营等。",
-                color="#34D399",
+                color="#047857",
             )
             self._append_log(
                 "SUCCESS",
@@ -1206,7 +1206,7 @@ class MainWindow(QMainWindow):
             self._rebuild_scene_tree()
             # Highlight the cropped area on screen immediately as confirmation
             self._canvas.set_matches([MatchResult(found=True, rect=rect, confidence=1.0, label="已学会!")])
-            self._simple_panel.set_live_hint("✓ 图标已自动保存并识别就绪！可以直接点下方绿色按钮启动挂机。", color="#34D399")
+            self._simple_panel.set_live_hint("✓ 图标已自动保存并识别就绪！可以直接点下方绿色按钮启动挂机。", color="#047857")
             self._append_log("SUCCESS", f"引导框选完成，已自动保存模板: {rel_path_str} ({rect.w}x{rect.h})")
             self._set_canvas_mode("browse")
             return
@@ -1243,7 +1243,7 @@ class MainWindow(QMainWindow):
             self._canvas.set_matches([MatchResult(found=True, rect=rect, confidence=1.0, label=new_rule.name)])
             self._simple_panel.set_live_hint(
                 f"✓ 已学会【{new_rule.name}】并自动保存！以后看到这个按钮就会自动点击。",
-                color="#34D399",
+                color="#047857",
             )
             self._append_log("SUCCESS", f"已学会新按钮并保存规则: {new_rule.name} ({rel_path.as_posix()})")
             self._set_canvas_mode("browse")
@@ -1343,7 +1343,7 @@ class MainWindow(QMainWindow):
                 rule.enabled = not is_barb
 
         self._rebuild_scene_tree()
-        self._simple_panel.set_live_hint(f"已切换野外目标为：【{label}】。", color="#93C5FD")
+        self._simple_panel.set_live_hint(f"已切换野外目标为：【{label}】。", color="#1D4ED8")
         self._append_log("INFO", f"已切换野外搜索目标为: {label}")
 
     def _toggle_scene_category(self, category: str, enabled: bool) -> None:
@@ -1477,7 +1477,7 @@ class MainWindow(QMainWindow):
             item.setText(0, f"P{rule.priority}")
             item.setText(1, rule.name)
             item.setText(2, rule.category)
-            color = QColor("#E2E8F0") if rule.enabled else QColor("#64748B")
+            color = QColor("#0F172A") if rule.enabled else QColor("#64748B")
             for col in range(4):
                 item.setForeground(col, color)
 
@@ -1813,13 +1813,13 @@ class MainWindow(QMainWindow):
 
     def _on_rok_task_changed(self, title: str) -> None:
         self._status_lbl.setText(f"执行中: {title}")
-        self._simple_panel.set_live_hint(f"当前任务：{title}", color="#34D399")
+        self._simple_panel.set_live_hint(f"当前任务：{title}", color="#047857")
 
     def _on_scene_alert_triggered(self, rule_name: str, message: str) -> None:
         QApplication.beep()
         self._btn_pause.setText("▶ 继续")
         self._simple_panel.set_running_state(True, paused=True)
-        self._simple_panel.set_live_hint(f"⚠ {rule_name}：已暂停，人工处理完后请点击【继续】。", color="#FBBF24")
+        self._simple_panel.set_live_hint(f"⚠ {rule_name}：已暂停，人工处理完后请点击【继续】。", color="#B45309")
         self._status_lbl.setText(f"需人工处理: {rule_name}")
         QMessageBox.warning(self, f"人工接管提醒 · {rule_name}", message)
 
@@ -1879,21 +1879,21 @@ class MainWindow(QMainWindow):
             rule: SceneRule = item.data(0, Qt.ItemDataRole.UserRole)
             cap = f"{count}/{rule.max_triggers}" if rule.max_triggers > 0 else str(count)
             item.setText(3, cap)
-            item.setForeground(3, QColor("#34D399"))
+            item.setForeground(3, QColor("#047857"))
             self._scene_tree.scrollToItem(item)
 
     def _on_worker_step_started(self, step_id: str) -> None:
         item = self._step_items.get(step_id)
         if item is not None:
             item.setText(2, "运行中")
-            item.setForeground(2, QColor("#38BDF8"))
+            item.setForeground(2, QColor("#0369A1"))
             self._step_tree.scrollToItem(item)
 
     def _on_worker_step_finished(self, step_id: str, success: bool, _detail: str) -> None:
         item = self._step_items.get(step_id)
         if item is not None:
             item.setText(2, "完成" if success else "跳过")
-            item.setForeground(2, QColor("#34D399") if success else QColor("#FBBF24"))
+            item.setForeground(2, QColor("#047857") if success else QColor("#B45309"))
 
     def _on_worker_frame(self, frame: np.ndarray, matches: list[MatchResult]) -> None:
         self._canvas.set_frame(frame, matches)
@@ -1919,12 +1919,12 @@ class MainWindow(QMainWindow):
     def _append_log(self, level: str, message: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         colors = {
-            "INFO": "#CBD5E1",
-            "SUCCESS": "#34D399",
-            "WARN": "#FBBF24",
-            "ERROR": "#F87171",
+            "INFO": "#1E293B",
+            "SUCCESS": "#047857",
+            "WARN": "#B45309",
+            "ERROR": "#DC2626",
         }
-        color = colors.get(level.upper(), "#CBD5E1")
+        color = colors.get(level.upper(), "#1E293B")
         safe_msg = message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         html = (
             f'<span style="color:#64748B;">[{ts}]</span> '

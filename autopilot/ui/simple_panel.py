@@ -89,7 +89,7 @@ class SimpleModePanel(QWidget):
         card = QFrame()
         card.setObjectName("panel")
         card.setStyleSheet(
-            "QFrame#panel { background-color: #191E2A; border: 1px solid #2A3347; border-radius: 10px; }"
+            "QFrame#panel { background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; }"
         )
         vbox = QVBoxLayout(card)
         vbox.setContentsMargins(12, 10, 12, 12)
@@ -98,11 +98,11 @@ class SimpleModePanel(QWidget):
         head = QHBoxLayout()
         badge = QLabel(step_tag)
         badge.setStyleSheet(
-            "background-color: #1E3A8A; color: #93C5FD; border-radius: 4px; "
+            "background-color: #DBEAFE; color: #1D4ED8; border-radius: 4px; "
             "padding: 2px 7px; font-weight: 700; font-size: 11px; border: none;"
         )
         t_lbl = QLabel(title)
-        t_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #F1F5F9; border: none;")
+        t_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A; border: none; background: transparent;")
         head.addWidget(badge)
         head.addWidget(t_lbl, 1)
         vbox.addLayout(head)
@@ -111,7 +111,7 @@ class SimpleModePanel(QWidget):
     def _make_task_row_box(self) -> tuple[QFrame, QVBoxLayout]:
         box = QFrame()
         box.setStyleSheet(
-            "QFrame { background-color: #131720; border: 1px solid #252E42; border-radius: 8px; }"
+            "QFrame { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; }"
         )
         lay = QVBoxLayout(box)
         lay.setContentsMargins(10, 8, 10, 8)
@@ -123,7 +123,7 @@ class SimpleModePanel(QWidget):
 
         self._conn_status_lbl = QLabel("● 尚未连接模拟器")
         self._conn_status_lbl.setWordWrap(True)
-        self._conn_status_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; border: none;")
+        self._conn_status_lbl.setStyleSheet("color: #475569; font-size: 12px; border: none; background: transparent;")
         vbox.addWidget(self._conn_status_lbl)
 
         self._btn_connect_mumu = QPushButton("一键连接 MuMu 模拟器")
@@ -149,14 +149,14 @@ class SimpleModePanel(QWidget):
 
         note = QLabel("参考开源 RoK 架构 + 中英文离线 OCR，直接按勾选顺序循环执行，无需手动截图或录制！")
         note.setWordWrap(True)
-        note.setStyleSheet("color: #34D399; font-size: 12px; font-weight: 600; border: none;")
+        note.setStyleSheet("color: #047857; font-size: 12px; font-weight: 600; border: none; background: transparent;")
         vbox.addWidget(note)
 
         # 1. Gather Resource
         g_box, g_lay = self._make_task_row_box()
         self._cb_gather = QCheckBox("自动野外采集资源")
         self._cb_gather.setChecked(True)
-        self._cb_gather.setStyleSheet("font-weight: 700; color: #F8FAFC; border: none;")
+        self._cb_gather.setStyleSheet("font-weight: 700; color: #0F172A;")
         g_lay.addWidget(self._cb_gather)
 
         g_opts = QHBoxLayout()
@@ -183,7 +183,7 @@ class SimpleModePanel(QWidget):
         b_row = QHBoxLayout()
         self._cb_barb = QCheckBox("自动攻打野蛮人（打野）")
         self._cb_barb.setChecked(False)
-        self._cb_barb.setStyleSheet("font-weight: 700; color: #F8FAFC; border: none;")
+        self._cb_barb.setStyleSheet("font-weight: 700; color: #0F172A;")
         self._barb_rounds_spin = QSpinBox()
         self._barb_rounds_spin.setRange(1, 10)
         self._barb_rounds_spin.setValue(2)
@@ -194,7 +194,7 @@ class SimpleModePanel(QWidget):
         b_lay.addLayout(b_row)
         b_desc = QLabel("自动点放大镜 → 野蛮人 → 搜索 → 攻击 → 派兵（行动力不足自动结束）。")
         b_desc.setWordWrap(True)
-        b_desc.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+        b_desc.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
         b_lay.addWidget(b_desc)
         vbox.addWidget(b_box)
 
@@ -203,7 +203,7 @@ class SimpleModePanel(QWidget):
         u_head = QHBoxLayout()
         self._cb_upgrade = QCheckBox("自动建筑升级（主城 + 其他建筑同步升）")
         self._cb_upgrade.setChecked(True)
-        self._cb_upgrade.setStyleSheet("font-weight: 700; color: #F8FAFC; border: none;")
+        self._cb_upgrade.setStyleSheet("font-weight: 700; color: #0F172A;")
         self._upgrade_queues_spin = QSpinBox()
         self._upgrade_queues_spin.setRange(1, 2)
         self._upgrade_queues_spin.setValue(2)
@@ -235,30 +235,35 @@ class SimpleModePanel(QWidget):
 
         self._building_pos_lbl = QLabel("未指定（依次点选主城和其他要升级的建筑）")
         self._building_pos_lbl.setWordWrap(True)
-        self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
+        self._building_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
         u_lay.addWidget(self._building_pos_lbl)
 
         u_desc = QLabel("按顺序升级：缺前置自动点「GO」先升前置；主城升级中/资源不足或有第2队列时，自动接着升后面的其他建筑。")
         u_desc.setWordWrap(True)
-        u_desc.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+        u_desc.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
         u_lay.addWidget(u_desc)
         vbox.addWidget(u_box)
 
-        # 4. Quests + Alliance Help + Tutorial (compact checklist)
+        # 4. Quests + Alliance Help + Alliance Help Request + Tutorial (compact checklist)
         d_box, d_lay = self._make_task_row_box()
         self._cb_quests = QCheckBox("自动领取任务奖励 & 每日 5 个活跃宝箱")
         self._cb_quests.setChecked(True)
-        self._cb_quests.setStyleSheet("font-weight: 600; color: #E2E8F0; border: none;")
+        self._cb_quests.setStyleSheet("font-weight: 600; color: #1E293B;")
         d_lay.addWidget(self._cb_quests)
 
         self._cb_alliance = QCheckBox("自动联盟帮助（一键帮盟友加速）")
         self._cb_alliance.setChecked(True)
-        self._cb_alliance.setStyleSheet("font-weight: 600; color: #E2E8F0; border: none;")
+        self._cb_alliance.setStyleSheet("font-weight: 600; color: #1E293B;")
         d_lay.addWidget(self._cb_alliance)
+
+        self._cb_alliance_request = QCheckBox("自动联盟求助（点主城求助握手气泡 + 升级后求助）")
+        self._cb_alliance_request.setChecked(True)
+        self._cb_alliance_request.setStyleSheet("font-weight: 600; color: #1E293B;")
+        d_lay.addWidget(self._cb_alliance_request)
 
         self._cb_tutorial = QCheckBox("自动过新手教程（跳过剧情 + 聚光灯高亮）")
         self._cb_tutorial.setChecked(False)
-        self._cb_tutorial.setStyleSheet("font-weight: 600; color: #E2E8F0; border: none;")
+        self._cb_tutorial.setStyleSheet("font-weight: 600; color: #1E293B;")
         d_lay.addWidget(self._cb_tutorial)
         vbox.addWidget(d_box)
 
@@ -266,7 +271,7 @@ class SimpleModePanel(QWidget):
         c_row = QHBoxLayout()
         self._cb_loop = QCheckBox("循环运行")
         self._cb_loop.setChecked(True)
-        self._cb_loop.setStyleSheet("font-weight: 600; color: #CBD5E1; border: none;")
+        self._cb_loop.setStyleSheet("font-weight: 600; color: #1E293B;")
         self._break_spin = QDoubleSpinBox()
         self._break_spin.setRange(0.2, 60.0)
         self._break_spin.setSingleStep(0.5)
@@ -279,7 +284,7 @@ class SimpleModePanel(QWidget):
 
         guard_lbl = QLabel("安全守护已常驻开启：遇到人机验证弹窗立即暂停响铃，自动拦截退出游戏弹窗。")
         guard_lbl.setWordWrap(True)
-        guard_lbl.setStyleSheet("color: #64748B; font-size: 11px; border: none;")
+        guard_lbl.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
         vbox.addWidget(guard_lbl)
 
         return card
@@ -335,7 +340,7 @@ class SimpleModePanel(QWidget):
     def _build_step3_footer(self) -> QWidget:
         box = QFrame()
         box.setStyleSheet(
-            "QFrame { background-color: #191E2A; border: 1px solid #2A3347; border-radius: 10px; }"
+            "QFrame { background-color: #FFFFFF; border: 1px solid #CBD5E1; border-radius: 10px; }"
         )
         lay = QVBoxLayout(box)
         lay.setContentsMargins(12, 10, 12, 10)
@@ -362,7 +367,7 @@ class SimpleModePanel(QWidget):
 
         self._live_hint_lbl = QLabel("提示：连上 MuMu 并勾选任务后，点绿色按钮即可全自动循环。")
         self._live_hint_lbl.setWordWrap(True)
-        self._live_hint_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; border: none;")
+        self._live_hint_lbl.setStyleSheet("color: #475569; font-size: 12px; border: none; background: transparent;")
         lay.addWidget(self._live_hint_lbl)
         return box
 
@@ -385,6 +390,7 @@ class SimpleModePanel(QWidget):
             upgrade_building_positions=positions,
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
+            enable_alliance_request=self._cb_alliance_request.isChecked(),
             loop_forever=self._cb_loop.isChecked(),
             break_minutes=float(self._break_spin.value()),
         )
@@ -403,10 +409,10 @@ class SimpleModePanel(QWidget):
                 for i, (x, y) in enumerate(positions)
             ]
             self._building_pos_lbl.setText(f"✓ 已选 {len(positions)} 座：" + " → ".join(parts))
-            self._building_pos_lbl.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700; border: none;")
+            self._building_pos_lbl.setStyleSheet("color: #047857; font-size: 11px; font-weight: 700; border: none; background: transparent;")
         else:
             self._building_pos_lbl.setText("未指定（依次点选主城和其他要升级的建筑）")
-            self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
+            self._building_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
 
     def set_upgrade_building_positions(self, positions: list[tuple[int, int]], persist: bool = True) -> None:
         deduped: list[tuple[int, int]] = []
@@ -499,11 +505,11 @@ class SimpleModePanel(QWidget):
     def set_connection_state(self, connected: bool, label: str = "") -> None:
         if connected:
             self._conn_status_lbl.setText(f"● 已连接：{label}")
-            self._conn_status_lbl.setStyleSheet("color: #34D399; font-size: 12px; font-weight: 600; border: none;")
+            self._conn_status_lbl.setStyleSheet("color: #047857; font-size: 12px; font-weight: 600; border: none; background: transparent;")
             self._btn_connect_mumu.setText("重新扫描连接 MuMu")
         else:
             self._conn_status_lbl.setText("● 尚未连接模拟器")
-            self._conn_status_lbl.setStyleSheet("color: #94A3B8; font-size: 12px; border: none;")
+            self._conn_status_lbl.setStyleSheet("color: #475569; font-size: 12px; border: none; background: transparent;")
             self._btn_connect_mumu.setText("一键连接 MuMu 模拟器")
 
     def set_running_state(self, running: bool, paused: bool = False) -> None:
@@ -523,9 +529,9 @@ class SimpleModePanel(QWidget):
         self._btn_start_stop.style().unpolish(self._btn_start_stop)
         self._btn_start_stop.style().polish(self._btn_start_stop)
 
-    def set_live_hint(self, text: str, color: str = "#93C5FD") -> None:
+    def set_live_hint(self, text: str, color: str = "#1D4ED8") -> None:
         self._live_hint_lbl.setText(text)
-        self._live_hint_lbl.setStyleSheet(f"color: {color}; font-size: 12px; border: none;")
+        self._live_hint_lbl.setStyleSheet(f"color: {color}; font-size: 12px; border: none; background: transparent;")
 
     def set_recording_state(self, recording: bool, step_count: int = 0) -> None:
         self._recording = recording

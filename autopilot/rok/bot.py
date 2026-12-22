@@ -90,6 +90,7 @@ class RoKConfig:
 
     enable_quests: bool = True
     enable_alliance_help: bool = True
+    enable_alliance_request: bool = True
 
     loop_forever: bool = True
     break_minutes: float = 2.0
@@ -1842,6 +1843,9 @@ class RoKTaskBot:
             outcome = _traverse_upgrade_chain("当前界面")
             if outcome == "upgraded":
                 upgraded_count += 1
+                if self.config.enable_alliance_request:
+                    self._sleep(0.6)
+                    self._tap_visible_help_bubbles(max_taps=2, log_prefix="[建筑升级·联盟求助]")
             elif outcome == "queue_full":
                 queue_full = True
             if not targets:
@@ -1883,6 +1887,9 @@ class RoKTaskBot:
                 outcome = _traverse_upgrade_chain(f"目标#{idx + 1}")
                 if outcome == "upgraded":
                     upgraded_count += 1
+                    if self.config.enable_alliance_request:
+                        self._sleep(0.6)
+                        self._tap_visible_help_bubbles(max_taps=2, log_prefix=f"[建筑升级 目标#{idx + 1}·联盟求助]")
                     if upgraded_count < max_starts:
                         self._dismiss_popups_safely(2)
                 elif outcome == "queue_full":
@@ -1959,6 +1966,59 @@ class RoKTaskBot:
         )
         self._dismiss_popups_safely(3)
         return hit is not None
+
+    def _find_city_help_bubble(self, frame: np.ndarray) -> Optional[MatchResult]:
+        """Locate a floating Alliance Help / Request Help handshake bubble in Home City."""
+        roi_city = (80, 100, 1120, 560)
+        tpl_hit = self._match_templates(
+            frame, ("city_help_bubble.png",), threshold=0.78, roi_1280=roi_city
+        )
+        if tpl_hit is not None:
+            return tpl_hit
+
+        items = self._ocr_items(frame, roi_1280=roi_city, min_conf=0.35)
+        self._check_safety_guards(frame, items)
+        return self._find_regex_in_items(
+            [it for it in items if len(self._normalize_ocr_text(it.text)) <= 12],
+            r"^(?:求助|联盟求助|请求帮助|Request\s*Help)$",
+        )
+
+    def _tap_visible_help_bubbles(self, max_taps: int = 5, log_prefix: str = "[联盟求助]") -> int:
+        """Tap all visible floating handshake / Request Help bubbles in Home City with anti-loop guard."""
+        clicked = 0
+        tapped_spots: list[tuple[int, int]] = []
+        for _ in range(max(1, max_taps)):
+            self._check_control()
+            frame = self._capture()
+            hit = self._find_city_help_bubble(frame)
+            if hit is None or hit.center is None:
+                break
+            cx, cy = hit.center
+            same_spot_count = sum(1 for px, py in tapped_spots if abs(px - cx) <= 30 and abs(py - cy) <= 30)
+            if same_spot_count >= 2:
+                break
+            self._emit_frame(frame, [hit])
+            tx, ty = self.driver.tap(cx, cy, jitter=3)
+            tapped_spots.append((cx, cy))
+            clicked += 1
+            self._log(
+                "SUCCESS",
+                f"{log_prefix} 点击联盟求助气泡 ({tx}, {ty}, 来源={hit.text or hit.label})",
+            )
+            self._sleep(0.7)
+        return clicked
+
+    def task_request_alliance_help(self) -> int:
+        """Scan Home City and tap all floating Alliance Help Request handshake bubbles."""
+        self._set_task("自动联盟求助")
+        self._log("INFO", ">>> 开始任务：自动联盟求助（扫描主城求助握手气泡）")
+        self._ensure_home_city()
+        clicked = self._tap_visible_help_bubbles(max_taps=5, log_prefix="[联盟求助]")
+        if clicked > 0:
+            self._log("SUCCESS", f"[联盟求助] 本轮共点击 {clicked} 个联盟求助气泡。")
+        else:
+            self._log("INFO", "[联盟求助] 当前主城未发现待点击的联盟求助气泡。")
+        return clicked
 
     # =========================================================================
     # Task Fault Isolation & Main Loop
@@ -2041,6 +2101,15 @@ class RoKTaskBot:
                             any_action_succeeded = True
                     else:
                         summary_parts.append("建筑升级: 已跳过(异常)")
+                if self.config.enable_alliance_request:
+                    ok, req_val = self._run_task_safely("联盟求助", self.task_request_alliance_help)
+                    if ok:
+                        req_cnt = int(req_val or 0)
+                        summary_parts.append(f"联盟求助: {req_cnt}次")
+                        if req_cnt > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("联盟求助: 已跳过(异常)")
                 if self.config.enable_gather:
                     ok, g_val = self._run_task_safely("野外采集", self.task_gather_resource)
                     if ok:

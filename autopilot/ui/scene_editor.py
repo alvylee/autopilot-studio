@@ -297,7 +297,7 @@ class SceneRuleEditorWidget(QWidget):
             preview = QLabel()
             preview.setFixedHeight(52)
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            preview.setStyleSheet("background: #0D1017; border: 1px solid #283044; border-radius: 4px;")
+            preview.setStyleSheet("background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 4px;")
             self._load_preview(preview, str(p.get("template_path", "")))
             self._cond_form.addRow("预览", preview)
 

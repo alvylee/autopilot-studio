@@ -648,6 +648,7 @@ def test_run_skips_failing_tasks_and_continues_to_next_task(monkeypatch) -> None
             enable_tutorial=False,
             enable_quests=True,
             enable_alliance_help=False,
+            enable_alliance_request=False,
             enable_upgrade=True,
             enable_gather=True,
             enable_barbarians=True,
@@ -708,6 +709,40 @@ def test_march_queue_ocr_skips_gather_when_full(monkeypatch) -> None:
     assert driver.taps == []
 
 
+def test_request_alliance_help_taps_city_bubble_and_ocr(monkeypatch) -> None:
+    """Alliance Help Request taps floating handshake template bubble and OCR '求助' label, with anti-loop guard."""
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+
+    bubble_frame = city_frame.copy()
+    bcx, bcy = _paste_tpl(bubble_frame, "city_help_bubble.png", 520, 290)
+
+    state = {"bubble": True, "ocr_help": True}
+
+    def make_frame() -> np.ndarray:
+        return bubble_frame if state["bubble"] else city_frame
+
+    def on_tap(x: int, y: int) -> None:
+        if state["bubble"] and abs(x - bcx) <= 25 and abs(y - bcy) <= 25:
+            state["bubble"] = False
+        elif not state["bubble"] and state["ocr_help"] and abs(x - 720) <= 30 and abs(y - 420) <= 30:
+            state["ocr_help"] = False
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(driver=driver)
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(
+        bot,
+        "_ocr_items",
+        lambda _f, roi_1280=None, min_conf=0.42: [_make_item("求助", 720, 420)]
+        if (not state["bubble"] and state["ocr_help"])
+        else [],
+    )
+
+    clicked = bot.task_request_alliance_help()
+    assert clicked == 2
+    assert any(abs(tx - bcx) <= 20 and abs(ty - bcy) <= 20 for tx, ty in driver.taps)
+    assert any(abs(tx - 720) <= 20 and abs(ty - 420) <= 20 for tx, ty in driver.taps)
 
 
 def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:
@@ -749,6 +784,7 @@ def test_run_logs_honest_warning_when_no_task_actually_succeeded(monkeypatch) ->
             enable_tutorial=False,
             enable_quests=False,
             enable_alliance_help=False,
+            enable_alliance_request=False,
             enable_upgrade=True,
             upgrade_attempts=1,
             enable_gather=False,

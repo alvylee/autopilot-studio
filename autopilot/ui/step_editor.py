@@ -279,7 +279,7 @@ class StepEditorWidget(QWidget):
         preview = QLabel()
         preview.setFixedHeight(64)
         preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview.setStyleSheet("background: #0D1017; border: 1px solid #283044; border-radius: 4px;")
+        preview.setStyleSheet("background: #F8FAFC; border: 1px solid #CBD5E1; border-radius: 4px;")
         self._update_preview_label(preview, str(p.get("template_path", "")))
         self._form.addRow("模板预览", preview)
 

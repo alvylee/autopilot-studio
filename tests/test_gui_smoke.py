@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from autopilot.ui.main_window import MainWindow
-from autopilot.ui.theme import DARK_STYLESHEET
+from autopilot.ui.theme import LIGHT_STYLESHEET
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -19,7 +19,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
-    app.setStyleSheet(DARK_STYLESHEET)
+    app.setStyleSheet(LIGHT_STYLESHEET)
 
     win = MainWindow(base_dir=PROJECT_ROOT)
     win.show()
@@ -62,6 +62,7 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert cfg.upgrade_building_positions == [(640, 360), (400, 480)]
     assert cfg.enable_quests is True
     assert cfg.enable_alliance_help is True
+    assert cfg.enable_alliance_request is True
 
     # Test undo (pop) and clear helpers
     win._simple_panel.pop_upgrade_building_pos()
