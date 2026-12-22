@@ -1900,3 +1900,28 @@ def test_gather_nearby_skips_cannot_gather_prompt_and_continues() -> None:
     bot._find_and_tap_button = MagicMock(return_value=MatchResult(found=True, rect=Rect(900, 600, 80, 40), confidence=0.9))
 
     assert bot.task_gather_nearby() == 1
+
+
+def test_find_city_resource_bubbles_prefers_yellow_full_and_classifies_types() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.full((720, 1280, 3), (45, 130, 80), dtype=np.uint8)  # city grass BGR
+
+    # White lumber bubble (BGR orange-brown center)
+    frame[350:406, 500:552] = (245, 245, 245)
+    frame[362:392, 512:540] = (40, 110, 210)
+
+    # Pale-yellow FULL lumber bubble (cream-yellow bg BGR ~(190, 235, 245))
+    frame[350:406, 650:702] = (190, 235, 245)
+    frame[362:392, 662:690] = (40, 110, 210)
+
+    # Pale-yellow FULL food bubble (bright green corn center BGR ~(40, 200, 110))
+    frame[350:406, 800:852] = (190, 235, 245)
+    frame[362:392, 812:840] = (40, 200, 110)
+
+    hits = bot._find_city_resource_bubbles(frame)
+    assert len(hits) >= 2
+    # Yellow full bubbles must sort before white bubbles
+    assert hits[0]["is_full"] is True
+    assert {h["type"] for h in hits} >= {"wood", "food"}

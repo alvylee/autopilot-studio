@@ -189,3 +189,24 @@ def test_clear_buildings_preserves_identity_and_resets_caches(tmp_path: Path) ->
     assert reloaded.has_buildings() is False
     assert reloaded.tech_academy_pos is None
     assert reloaded.upgrade_building_positions == []
+
+
+def test_manual_calibration_replaces_unique_and_syncs_academy(tmp_path: Path) -> None:
+    store = ProfileStore(tmp_path / "profiles.json")
+    prof, is_new = store.get_or_create("240354443", "执政官240354443", "")
+    assert is_new is True
+    assert prof.has_buildings() is False
+
+    prof.set_building_anchor_manual("市政厅", 420, 260, view="center", cam_dx=0.0, cam_dy=0.0, zoom=0)
+    prof.set_building_anchor_manual("市政厅", 430, 270, view="center", cam_dx=0.0, cam_dy=0.0, zoom=0)
+    prof.set_building_anchor_manual("学院", 510, 180, view="center", cam_dx=0.0, cam_dy=0.0, zoom=0)
+    prof.set_building_anchor_manual("木材厂", 520, 340, view="south", cam_dx=0.0, cam_dy=-260.0, zoom=0)
+    store.save_profile(prof)
+
+    reloaded, is_new2 = store.get_or_create("240354443", "", "")
+    assert is_new2 is False
+    assert len(reloaded.building_anchors["市政厅"]) == 1
+    assert reloaded.first_pos("市政厅") == (430, 270)
+    assert reloaded.tech_academy_pos == [510, 180]
+    assert reloaded.first_anchor("木材厂")["view"] == "south"
+    assert reloaded.first_anchor("木材厂")["dy"] == -260.0

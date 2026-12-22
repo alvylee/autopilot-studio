@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import QThread, Signal
@@ -132,7 +132,13 @@ class RoKTaskWorker(QThread):
     alert_triggered = Signal(str, str)
     run_completed = Signal(bool)
 
-    def __init__(self, driver: DeviceDriver, config, max_cycles: int = 0) -> None:
+    def __init__(
+        self,
+        driver: DeviceDriver,
+        config,
+        max_cycles: int = 0,
+        on_calibration_needed: Optional[Callable[[object], bool]] = None,
+    ) -> None:
         super().__init__()
         from autopilot.rok.bot import RoKCallbacks, RoKTaskBot
 
@@ -144,6 +150,7 @@ class RoKTaskWorker(QThread):
             on_frame=self._on_frame,
             on_state_change=lambda st: self.state_changed.emit(st),
             on_alert=lambda title, msg: self.alert_triggered.emit(title, msg),
+            on_calibration_needed=on_calibration_needed,
         )
         self.bot = RoKTaskBot(driver=driver, config=config, callbacks=callbacks)
 

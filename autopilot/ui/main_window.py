@@ -5,18 +5,20 @@ from __future__ import annotations
 import copy
 import datetime
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -69,10 +71,12 @@ class MainWindow(QMainWindow):
 
     TAB_SCENE = 0
     TAB_WORKFLOW = 1
+    _calibration_requested = Signal(object, object, object)  # (profile, done_event, result_holder)
 
     def __init__(self, base_dir: Path, initial_file: Optional[Path] = None) -> None:
         super().__init__()
         self.base_dir = base_dir
+        self._calibration_requested.connect(self._show_building_calibration_dialog)
         self.setWindowTitle(f"{__app_name__} v{__version__} — PC / 安卓模拟器游戏界面识别与自动化工作台")
         self.resize(1480, 880)
 
@@ -1842,7 +1846,19 @@ class MainWindow(QMainWindow):
 
     def _launch_rok_worker(self, config: RoKConfig) -> None:
         assert self._driver is not None
-        worker = RoKTaskWorker(driver=self._driver, config=config)
+
+        def _request_calibration(profile) -> bool:
+            ev = threading.Event()
+            holder: dict = {"ok": False}
+            self._calibration_requested.emit(profile, ev, holder)
+            ev.wait()
+            return bool(holder.get("ok"))
+
+        worker = RoKTaskWorker(
+            driver=self._driver,
+            config=config,
+            on_calibration_needed=_request_calibration,
+        )
         worker.log_emitted.connect(self._append_log)
         worker.task_changed.connect(self._on_rok_task_changed)
         worker.frame_updated.connect(self._on_worker_frame)
@@ -1852,6 +1868,26 @@ class MainWindow(QMainWindow):
         self._worker = worker
         self._set_running_ui(True)
         worker.start()
+
+    def _show_building_calibration_dialog(self, profile, done_event, result_holder) -> None:
+        from autopilot.ui.building_calibration_dialog import BuildingCalibrationDialog
+
+        bot = getattr(getattr(self, "_worker", None), "bot", None)
+        if bot is None:
+            result_holder["ok"] = False
+            done_event.set()
+            return
+        try:
+            dlg = BuildingCalibrationDialog(
+                profile=profile,
+                capture_fn=bot._capture,
+                move_view_fn=bot._move_city_camera_to,
+                estimate_shift_fn=bot._estimate_frame_shift,
+                parent=self,
+            )
+            result_holder["ok"] = dlg.exec() == QDialog.DialogCode.Accepted
+        finally:
+            done_event.set()
 
     def _on_rok_task_changed(self, title: str) -> None:
         self._status_lbl.setText(f"执行中: {title}")

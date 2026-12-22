@@ -3,6 +3,16 @@
 All notable changes to **AutoPilot Studio** are documented in this file.
 Versioning uses `0.x.y` while under active real-device tuning, and every update bumps the version number.
 
+## [0.6.0] - 2026-12-22
+### Added
+- **首次建档「手动标定建筑中心向导」**（`manual_building_calibration_wizard`）：
+  - 新增 `autopilot/ui/building_calibration_dialog.py`（`BuildingCalibrationDialog`），顶部醒目提示「仅拖动平移、不要缩放」，内置「默认居中 / 下移看下方 / 右移看右侧」与「刷新画面（已手动拖动）」按钮。
+  - `GovernorProfile` 新增 `UNIQUE_BUILDINGS`、`set_building_anchor_manual()`（唯一建筑自动覆盖并同步 `tech_academy_pos`）与 `remove_last_anchor()`。
+  - `RoKCallbacks` 新增 `on_calibration_needed`，`RoKConfig` 新增 `require_manual_calibration_on_new_profile`（默认 `True`）；通过 `worker.py` 与 `main_window.py` 的 `Signal` + `threading.Event` 安全在主线程弹窗。
+- **城内采集白底/黄底浮动资源气泡直点**（`city_collect_bubbles_upgrade`）：
+  - 新增 `_find_city_resource_bubbles()` 识别主城上方白底（可采集）与淡黄底（满载）玉米/木材/石头气泡，优先点击黄底满载气泡，每类资源仅点 1 个。
+  - 在 `task_city_collect()` 最前面加入气泡直点通道，收齐的类别跳过后续建筑点击与弹窗环。
+
 ## [0.5.0] - 2026-12-22
 ### Added
 - **工人小屋空闲检查**（`builder_hut_idle_check_fix`）：`task_upgrade_building()` 前先读执政官档案中的「工人小屋 / 建筑工人小屋 / Builder's Hut」确认是否有空闲工人；全部建造中则跳过本轮，未知坐标或 OCR 不确定时保守放行。

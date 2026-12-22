@@ -133,6 +133,7 @@ class RoKConfig:
 
     enable_profile_sync: bool = True
     auto_scan_buildings_on_new_profile: bool = True
+    require_manual_calibration_on_new_profile: bool = True
     profiles_path: str = "workflows/rok_profiles.json"
 
     enable_city_collect: bool = True
@@ -173,6 +174,7 @@ class RoKCallbacks:
     on_frame: Optional[Callable[[np.ndarray, list[MatchResult]], None]] = None
     on_state_change: Optional[Callable[[str], None]] = None
     on_alert: Optional[Callable[[str, str], None]] = None
+    on_calibration_needed: Optional[Callable[[GovernorProfile], bool]] = None
 
 
 class _BotAborted(Exception):
@@ -4079,6 +4081,83 @@ class RoKTaskBot:
                         break
         return out
 
+    def _find_city_resource_bubbles(
+        self, frame: np.ndarray, roi_1280: tuple[int, int, int, int] = (140, 120, 1010, 490)
+    ) -> list[dict]:
+        """Detect floating white (ready) and pale-yellow (full) resource bubbles in Home City.
+
+        Returns list of dicts sorted with full (yellow) bubbles first:
+          {"type": "food"|"wood"|"stone", "center": (cx, cy), "is_full": bool, "score": float}
+        """
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return []
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        roi = self._scale_roi(frame, roi_1280)
+        rx, ry, rw, rh = roi.x, roi.y, roi.w, roi.h
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        if crop.size == 0:
+            return []
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        m_white = cv2.inRange(hsv, (0, 0, 210), (180, 32, 255))
+        m_yellow = cv2.inRange(hsv, (18, 25, 190), (36, 115, 255))
+        mask = cv2.bitwise_or(m_white, m_yellow)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        hits: list[dict] = []
+        min_w, max_w = 30 * sx, 76 * sx
+        min_h, max_h = 30 * sy, 88 * sy
+        for c in contours:
+            x, y, bw, bh = cv2.boundingRect(c)
+            if not (min_w <= bw <= max_w and min_h <= bh <= max_h):
+                continue
+            aspect = bw / float(max(1, bh))
+            if not (0.65 <= aspect <= 1.25):
+                continue
+            if cv2.contourArea(c) / float(max(1, bw * bh)) < 0.50:
+                continue
+
+            # Inner icon patch (avoid bottom pointer tip)
+            px = int(bw * 0.20)
+            py_top = int(bh * 0.16)
+            py_bot = int(bh * 0.28)
+            inner = hsv[y + py_top : y + bh - py_bot, x + px : x + bw - px]
+            if inner.size == 0:
+                continue
+
+            wood_r = float(cv2.inRange(inner, (5, 90, 90), (20, 255, 255)).mean()) / 255.0
+            food_r = float(cv2.inRange(inner, (36, 80, 90), (78, 255, 255)).mean()) / 255.0
+            stone_r = float(cv2.inRange(inner, (90, 15, 95), (125, 90, 210)).mean()) / 255.0
+            scores = {"wood": wood_r, "food": food_r, "stone": stone_r}
+            rtype, rval = max(scores.items(), key=lambda kv: kv[1])
+            # Reject non-resource bubbles (alliance handshake, tavern quest, troop icons, etc.)
+            if rval < 0.22:
+                continue
+
+            bg_yellow_ratio = float(m_yellow[y : y + bh, x : x + bw].mean()) / 255.0
+            is_full = bg_yellow_ratio >= 0.25
+            cx = rx + x + bw // 2
+            cy = ry + y + bh // 2
+            if self._blocked_overlap(frame, (cx, cy, bw, bh)) > 0.45:
+                continue
+
+            hits.append(
+                {
+                    "type": rtype,
+                    "center": (int(cx), int(cy)),
+                    "is_full": is_full,
+                    "score": round(rval, 3),
+                }
+            )
+
+        # Full (yellow) bubbles first, then higher icon confidence
+        hits.sort(key=lambda d: (0 if d["is_full"] else 1, -d["score"]))
+        return hits
+
     def task_city_collect(self) -> int:
         """Collect one building of each resource type without repeatedly tapping non-resource buildings."""
         self._set_task("城内采集")
@@ -4090,6 +4169,23 @@ class RoKTaskBot:
         self._deselect_building()
 
         collected_keys: set[str] = set()
+        # 0) Fast path (zero popups / zero selection rings): directly tap floating resource bubbles
+        frame = self._capture()
+        bubbles = self._find_city_resource_bubbles(frame)
+        if bubbles:
+            zh_map = {"food": "粮食", "wood": "木材", "stone": "石头"}
+            for b in bubbles:
+                rtype = b["type"]
+                if rtype in collected_keys:
+                    continue
+                self._check_control()
+                bx, by = b["center"]
+                self.driver.tap(bx, by, jitter=5)
+                self._sleep(0.35)
+                collected_keys.add(rtype)
+                tag = "满载黄底" if b["is_full"] else "白底"
+                self._log("SUCCESS", f"[城内采集] 已直接点击{tag}气泡收取【{zh_map.get(rtype, rtype)}】({bx}, {by})。")
+
         known_pos = self._load_profile_resource_positions()
 
         # Default target types: only require gold when a Goldmine is already known/recorded
@@ -4573,12 +4669,19 @@ class RoKTaskBot:
         try:
             if self.config.enable_profile_sync:
                 _, prof = self._run_task_safely("执政官档案识别", self.task_identify_governor_profile)
-                if (
-                    prof is not None
-                    and not prof.has_buildings()
-                    and self.config.auto_scan_buildings_on_new_profile
-                ):
-                    self._run_task_safely("首次建档建筑扫描", self.task_scan_city_buildings)
+                if prof is not None and not prof.has_buildings():
+                    if self.config.require_manual_calibration_on_new_profile and self.callbacks.on_calibration_needed:
+                        self._set_task("等待手动标定建筑位置")
+                        self._log("INFO", f"[首次建档] 执政官 {prof.name} 尚无建筑记录，已弹出标定向导（请勿缩放）。")
+                        saved = bool(self.callbacks.on_calibration_needed(prof))
+                        if saved:
+                            self.profile_store.save_profile(prof)
+                            self._apply_profile_building_hints(prof)
+                            self._log("SUCCESS", f"[首次建档] 已保存 {len(prof.building_anchors)} 类建筑坐标。")
+                        else:
+                            self._log("WARN", "[首次建档] 用户取消或未完成建筑标定。")
+                    elif self.config.auto_scan_buildings_on_new_profile:
+                        self._run_task_safely("首次建档建筑扫描", self.task_scan_city_buildings)
 
             while True:
                 self._check_control()

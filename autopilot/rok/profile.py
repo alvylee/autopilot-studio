@@ -6,6 +6,29 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+UNIQUE_BUILDINGS: frozenset[str] = frozenset(
+    {
+        "市政厅",
+        "学院",
+        "工人小屋",
+        "建筑工人小屋",
+        "兵营",
+        "靶场",
+        "马厩",
+        "攻城武器厂",
+        "警戒塔",
+        "城墙",
+        "商栈",
+        "联盟中心",
+        "仓库",
+        "酒馆",
+        "斥候营地",
+        "铁匠铺",
+        "驿站",
+        "纪念碑",
+    }
+)
+
 
 @dataclass
 class GovernorProfile:
@@ -22,9 +45,12 @@ class GovernorProfile:
     updated_at: float = field(default_factory=time.time)
 
     def has_buildings(self) -> bool:
-        return bool(self.buildings) or bool(self.building_anchors)
+        return bool(self.building_anchors or self.buildings)
 
     def first_pos(self, building_name: str) -> Optional[tuple[int, int]]:
+        arr = self.building_anchors.get(building_name)
+        if arr:
+            return (int(arr[0]["x"]), int(arr[0]["y"]))
         pts = self.buildings.get(building_name)
         if not pts:
             return None
@@ -76,6 +102,51 @@ class GovernorProfile:
         if pt is not None:
             return {"view": "center", "x": pt[0], "y": pt[1], "dx": 0.0, "dy": 0.0, "zoom": 0}
         return None
+
+    def set_building_anchor_manual(
+        self,
+        name: str,
+        x: int,
+        y: int,
+        view: str = "center",
+        cam_dx: float = 0.0,
+        cam_dy: float = 0.0,
+        zoom: int = 0,
+    ) -> None:
+        """Manually calibrated center point: replaces existing entry for unique buildings."""
+        clean = name.strip()
+        if not clean:
+            return
+        entry = {
+            "view": str(view),
+            "x": int(x),
+            "y": int(y),
+            "dx": round(float(cam_dx), 1),
+            "dy": round(float(cam_dy), 1),
+            "zoom": int(zoom),
+        }
+        if clean in UNIQUE_BUILDINGS:
+            self.building_anchors[clean] = [entry]
+            self.buildings[clean] = [[int(x), int(y)]] if view == "center" else self.buildings.get(clean, [])
+        else:
+            arr = self.building_anchors.setdefault(clean, [])
+            arr.insert(0, entry)
+            if view == "center":
+                self.buildings.setdefault(clean, []).insert(0, [int(x), int(y)])
+        # Keep shortcut fields synced for Academy
+        if clean == "学院":
+            self.tech_academy_pos = [int(x), int(y)]
+        self.updated_at = time.time()
+
+    def remove_last_anchor(self, name: str) -> None:
+        clean = name.strip()
+        if clean in self.building_anchors:
+            self.building_anchors.pop(clean, None)
+        if clean in self.buildings:
+            self.buildings.pop(clean, None)
+        if clean == "学院":
+            self.tech_academy_pos = None
+        self.updated_at = time.time()
 
     def record_building(self, name: str, pos: tuple[int, int], dedupe_px: int = 55) -> bool:
         clean = name.strip()
