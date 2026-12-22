@@ -432,6 +432,57 @@ def test_upgrade_multi_building_parallel_and_busy_fallback(monkeypatch) -> None:
     assert seq2 == [0, 1]
 
 
+def test_upgrade_high_building_finds_bottom_action_bar_hex(monkeypatch) -> None:
+    """Reproduces real RoK layout: pinned building at (447, 262) pops action bar at bottom (640, 625)."""
+    state = {"screen": "city"}
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+
+    ring_bottom_frame = city_frame.copy()
+    hex_cx, hex_cy = 640, 625
+    _draw_green_hex_upgrade(ring_bottom_frame, hex_cx, hex_cy, r=34)
+
+    modal_frame = city_frame.copy()
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    def make_frame() -> np.ndarray:
+        if state["screen"] == "ring":
+            return ring_bottom_frame
+        if state["screen"] == "modal":
+            return modal_frame
+        return city_frame
+
+    def on_tap(x: int, y: int) -> None:
+        if state["screen"] == "city" and abs(x - 447) < 25 and abs(y - 262) < 25:
+            state["screen"] = "ring"
+        elif state["screen"] == "ring" and abs(x - 447) < 25 and abs(y - 262) < 25:
+            # Tapping the building a second time deselects it in RoK!
+            state["screen"] = "city"
+        elif state["screen"] == "ring" and abs(x - hex_cx) < 35 and abs(y - hex_cy) < 35:
+            state["screen"] = "modal"
+        elif state["screen"] == "modal" and abs(x - 860) < 40 and abs(y - 560) < 40:
+            state["screen"] = "upgrading"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(upgrade_attempts=1, upgrade_building_positions=[(447, 262)]),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(
+        bot,
+        "_ocr_items",
+        lambda _f, roi_1280=None, min_conf=0.42: [_make_item("升级", 860, 560)] if state["screen"] == "modal" else [],
+    )
+
+    assert bot.task_upgrade_building() is True
+    assert state["screen"] == "upgrading"
+    # Must tap (447, 262) only ONCE (no harmful double-tap!) and tap bottom hex (640, 625)
+    assert sum(1 for tx, ty in driver.taps if abs(tx - 447) < 25 and abs(ty - 262) < 25) == 1
+    assert (hex_cx, hex_cy) in driver.taps
+
+
 def test_gather_retries_center_and_uses_cyan_button(monkeypatch) -> None:
     """Corrupted *_new templates must be gone; Gather retries (640,360), skips 'Gathering Speed', and clicks cyan button."""
     assert not (DEFAULT_ROK_ASSETS_DIR / "resource_gather_button_new.png").exists()

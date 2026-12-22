@@ -1243,47 +1243,56 @@ class RoKTaskBot:
         return dispatched
 
     def _ring_search_roi(self) -> tuple[int, int, int, int]:
-        """1280x720 ROI around the currently selected building where its action ring (hexagon buttons) appears."""
-        pos = getattr(self, "_ring_anchor", None)
-        if not pos:
-            return (160, 100, 960, 600)
-        bx, by = pos
-        x0, y0 = max(0, bx - 340), max(60, by - 280)
-        x1, y1 = min(REF_W, bx + 340), min(REF_H - 10, by + 320)
-        return (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+        """1280x720 ROI covering both the city playfield and the bottom building action bar (y=120..715).
 
-    def _find_green_hex_upgrade(self, frame: np.ndarray) -> Optional[MatchResult]:
-        """Locate the GREEN HEXAGON button with a white up-arrow (RoK building ring 'Upgrade').
+        In Rise of Kingdoms, tapping ANY building (even near the top of the screen like y=260)
+        pops up the action bar (Info / green-hex Upgrade / etc.) near the bottom center (y≈540..690).
+        Never crop off the bottom area based on the pinned building's Y coordinate.
+        """
+        return (140, 120, 1000, 595)
 
-        Pure colour/shape detection, so it survives client updates that change icon art slightly:
-        bright saturated convex hexagon/round button with an interior white upward arrow.
+    def _find_green_hex_upgrade(
+        self,
+        frame: np.ndarray,
+        roi_1280: Optional[tuple[int, int, int, int]] = None,
+        require_arrow: bool = True,
+    ) -> Optional[MatchResult]:
+        """Locate the GREEN HEXAGON button with an upward arrow (RoK building action bar 'Upgrade').
+
+        Pure colour/shape detection so it survives client updates and language differences:
+        convex green hexagon/round button with an interior bright/contrasting upward arrow,
+        preferring RoK's bottom building action bar.
         """
         import cv2
 
         if frame is None or frame.ndim != 3:
             return None
         h, w = frame.shape[:2]
-        roi = self._scale_roi(frame, self._ring_search_roi())
+        roi = self._scale_roi(frame, roi_1280 or self._ring_search_roi())
         rx, ry = max(0, roi.x), max(0, roi.y)
         rw, rh = min(w - rx, roi.w), min(h - ry, roi.h)
         if rw < 10 or rh < 10:
             return None
         sub = frame[ry : ry + rh, rx : rx + rw]
         hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
-        green = cv2.inRange(hsv, (35, 110, 120), (88, 255, 255))
+        green = cv2.inRange(hsv, (30, 75, 85), (92, 255, 255))
         green = cv2.morphologyEx(green, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
-        white = cv2.inRange(hsv, (0, 0, 185), (179, 85, 255))
+
+        # Interior arrow can be crisp white, off-white, pale mint-green, or pale yellow
+        white_or_pale = cv2.inRange(hsv, (0, 0, 165), (179, 135, 255))
+        non_green_bright = cv2.bitwise_and(
+            cv2.bitwise_not(green), cv2.inRange(hsv, (0, 0, 145), (179, 255, 255))
+        )
+        arrow_mask = cv2.bitwise_or(white_or_pale, non_green_bright)
 
         s = min(w / float(REF_W), h / float(REF_H))
         s2 = (w / float(REF_W)) * (h / float(REF_H))
-        min_dim, max_dim = 30 * s, 125 * s
-        min_area, max_area = 700 * s2, 13000 * s2
+        min_dim, max_dim = 26 * s, 135 * s
+        min_area, max_area = 550 * s2, 16000 * s2
         erode_k = max(3, int(round(3 * s))) | 1
         erode_kernel = np.ones((erode_k, erode_k), np.uint8)
         contours, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-        pin = getattr(self, "_ring_anchor", None)
-        pin_px = self._scale_pt(frame, pin[0], pin[1]) if pin else None
         best: Optional[MatchResult] = None
         best_score = -1e9
         for cnt in contours:
@@ -1294,45 +1303,47 @@ class RoKTaskBot:
             if box_area < min_area or box_area > max_area:
                 continue
             aspect = cw / float(ch)
-            if not 0.70 <= aspect <= 1.40:
+            if not 0.68 <= aspect <= 1.45:
                 continue
             # Convex hull solidity check rejects irregular city grass/trees
             hull = cv2.convexHull(cnt)
             hull_area = cv2.contourArea(hull)
-            if hull_area <= 0 or (cv2.contourArea(cnt) / hull_area) < 0.78:
+            if hull_area <= 0 or (cv2.contourArea(cnt) / hull_area) < 0.74:
                 continue
             filled = np.zeros_like(green)
             cv2.drawContours(filled, [cnt], -1, 255, thickness=-1)
             fill_ratio = cv2.countNonZero(filled) / box_area
-            if fill_ratio < 0.55:
+            if fill_ratio < 0.52:
                 continue
-            # Erode interior so bright outer rim/glow or adjacent walls don't fake an arrow
-            eroded = cv2.erode(filled, erode_kernel, iterations=1)
-            eroded_count = cv2.countNonZero(eroded)
-            if eroded_count <= 0:
-                continue
-            inner = cv2.bitwise_and(white, eroded)
-            arrow_ratio = cv2.countNonZero(inner) / float(eroded_count)
-            if arrow_ratio < 0.03 or arrow_ratio > 0.60:
-                continue
-            ys, xs = np.nonzero(inner)
-            if xs.size == 0:
-                continue
-            # Require horizontal centering of the arrow inside the button
-            if abs(float(np.mean(xs)) - (x + cw / 2.0)) > 0.30 * cw:
-                continue
-            # Arrow should be "upward": slightly more white mass in upper half of button
-            upward = float(np.mean(ys < (y + ch / 2.0))) - 0.5
+
+            arrow_ratio = 0.0
+            upward = 0.0
+            if require_arrow:
+                # Erode interior so bright outer rim/glow or adjacent walls don't fake an arrow
+                eroded = cv2.erode(filled, erode_kernel, iterations=1)
+                eroded_count = cv2.countNonZero(eroded)
+                if eroded_count <= 0:
+                    continue
+                inner = cv2.bitwise_and(arrow_mask, eroded)
+                arrow_ratio = cv2.countNonZero(inner) / float(eroded_count)
+                if arrow_ratio < 0.025 or arrow_ratio > 0.68:
+                    continue
+                ys, xs = np.nonzero(inner)
+                if xs.size == 0:
+                    continue
+                if abs(float(np.mean(xs)) - (x + cw / 2.0)) > 0.34 * cw:
+                    continue
+                upward = float(np.mean(ys < (y + ch / 2.0))) - 0.5
+
             approx = cv2.approxPolyDP(hull, 0.03 * cv2.arcLength(hull, True), True)
-            poly_bonus = 0.15 if 5 <= len(approx) <= 10 else 0.0
+            poly_bonus = 0.20 if 5 <= len(approx) <= 10 else 0.0
             cx, cy = rx + x + cw // 2, ry + y + ch // 2
-            score = fill_ratio + min(arrow_ratio, 0.25) * 2 + upward * 0.5 + poly_bonus
-            if pin_px is not None:
-                dist = ((cx - pin_px[0]) ** 2 + (cy - pin_px[1]) ** 2) ** 0.5
-                score -= dist / float(max(w, h))
+            # Strongly prefer buttons in RoK's bottom building action bar (y >= 60% of screen height)
+            bottom_bonus = 0.60 if cy >= int(0.60 * h) else 0.0
+            score = fill_ratio + min(arrow_ratio, 0.25) * 2.0 + upward * 0.4 + poly_bonus + bottom_bonus
             if score > best_score:
                 best_score = score
-                conf = float(max(0.0, min(1.0, 0.5 + fill_ratio * 0.3 + min(arrow_ratio, 0.25))))
+                conf = float(max(0.0, min(1.0, 0.52 + fill_ratio * 0.28 + min(arrow_ratio, 0.25))))
                 best = MatchResult(
                     found=True,
                     rect=Rect(rx + x, ry + y, cw, ch),
@@ -1342,9 +1353,32 @@ class RoKTaskBot:
                 )
         return best
 
+    def _find_green_hex_beside_info(self, frame: np.ndarray) -> Optional[MatchResult]:
+        """If the blue Info (i) action button is visible, look specifically to its right for the green hexagon."""
+        info_hit = self._match_templates(
+            frame,
+            ("building_info_button.png", "building_info_button_2.png"),
+            threshold=0.68,
+            roi_1280=(140, 380, 1000, 330),
+        )
+        if info_hit is None or info_hit.center is None:
+            return None
+        h, w = frame.shape[:2]
+        icx_ref = int(round(info_hit.center[0] * REF_W / float(w)))
+        icy_ref = int(round(info_hit.center[1] * REF_H / float(h)))
+        search_roi = (
+            max(0, icx_ref + 20),
+            max(120, icy_ref - 80),
+            min(REF_W - max(0, icx_ref + 20), 260),
+            min(REF_H - max(120, icy_ref - 80), 160),
+        )
+        if search_roi[2] < 30 or search_roi[3] < 30:
+            return None
+        return self._find_green_hex_upgrade(frame, roi_1280=search_roi, require_arrow=False)
+
     def _open_selected_building_upgrade_modal(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
-        """When a building is selected in Home City (action ring visible), tap the GREEN HEXAGON up-arrow button."""
-        # 1. Primary: green hexagon with white up-arrow (colour + shape, independent of language/icon art)
+        """When a building is selected in Home City (action bar visible), tap the GREEN HEXAGON up-arrow button."""
+        # 1. Primary: green hexagon with upward arrow anywhere in city + bottom action bar
         hex_hit = self._find_green_hex_upgrade(frame)
         if hex_hit is not None and hex_hit.center is not None:
             self._emit_frame(frame, [hex_hit])
@@ -1356,8 +1390,19 @@ class RoKTaskBot:
             self._sleep(1.2)
             return True
 
-        # 2. Fallback: short floating 'Upgrade / 升级' label under the ring button (exact short label only,
-        #    so long texts like 'Upgrade to Lv.' or building descriptions are not mis-clicked)
+        # 2. Secondary: blue Info (i) icon detected -> locate green hexagon directly to its right
+        side_hit = self._find_green_hex_beside_info(frame)
+        if side_hit is not None and side_hit.center is not None:
+            self._emit_frame(frame, [side_hit])
+            self.driver.tap(side_hit.center[0], side_hit.center[1], jitter=3)
+            self._log(
+                "INFO",
+                f"[建筑升级] 在建筑详情图标右侧命中绿色升级按钮 ({side_hit.center[0]}, {side_hit.center[1]})，正在打开升级面板...",
+            )
+            self._sleep(1.2)
+            return True
+
+        # 3. Fallback: short floating 'Upgrade / 升级' label under the action bar button
         ring_items = self._filter_items_in_roi(frame, items, roi_1280=self._ring_search_roi())
         upg_ring = self._find_regex_in_items(
             [it for it in ring_items if len(self._normalize_ocr_text(it.text)) <= 8],
@@ -1366,7 +1411,7 @@ class RoKTaskBot:
         if upg_ring is not None and upg_ring.center is not None:
             self._emit_frame(frame, [upg_ring])
             self.driver.tap(upg_ring.center[0], upg_ring.center[1], jitter=3)
-            self._log("INFO", f"[建筑升级] 点击建筑环形菜单文字【{upg_ring.text}】，正在打开升级面板...")
+            self._log("INFO", f"[建筑升级] 点击建筑操作栏文字【{upg_ring.text}】，正在打开升级面板...")
             self._sleep(1.2)
             return True
 
@@ -1455,11 +1500,13 @@ class RoKTaskBot:
         def _has_ring_upgrade_cue(f: np.ndarray, items_list: list[MatchResult]) -> bool:
             if self._find_green_hex_upgrade(f) is not None:
                 return True
+            if self._find_green_hex_beside_info(f) is not None:
+                return True
             ring_items = self._filter_items_in_roi(f, items_list, roi_1280=self._ring_search_roi())
             return (
                 self._find_regex_in_items(
                     [it for it in ring_items if len(self._normalize_ocr_text(it.text)) <= 8],
-                    r"^(?:升级|Upgrade)$",
+                    r"^(?:升级|Upgrade|详情|信息|装扮|Info|Style)$",
                 )
                 is not None
             )
@@ -1488,7 +1535,7 @@ class RoKTaskBot:
                     self._sleep(1.0)
                     continue
 
-                # If we just landed on a building ring (modal NOT open yet), tap the green hexagon Upgrade button
+                # If we just landed on a building action bar (modal NOT open yet), tap the green hexagon Upgrade button
                 if not self._is_upgrade_modal_open(frame2, items2):
                     if self._open_selected_building_upgrade_modal(frame2, items2):
                         continue
@@ -1496,14 +1543,18 @@ class RoKTaskBot:
                     if ring_busy is not None:
                         self._log(
                             "INFO",
-                            f"[建筑升级 {initial_label}] 该建筑环形菜单显示【{ring_busy.text or ring_busy.label}】（升级中），尝试下一座建筑。",
+                            f"[建筑升级 {initial_label}] 该建筑操作栏显示【{ring_busy.text or ring_busy.label}】（升级中），尝试下一座建筑。",
                         )
                         return "skip_building"
-                    seen2 = [self._normalize_ocr_text(it.text) for it in items2 if it.text.strip()][:8]
+                    # Report non-HUD OCR texts (below y=110) so top resource bar doesn't hide action bar text
+                    body_items = self._filter_items_in_roi(frame2, items2, roi_1280=(0, 110, REF_W, REF_H - 110))
+                    seen_body = [self._normalize_ocr_text(it.text) for it in body_items if it.text.strip()][:12]
+                    seen_all = [self._normalize_ocr_text(it.text) for it in items2 if it.text.strip()][:8]
+                    seen_show = seen_body or seen_all
                     self._log(
                         "WARN",
                         f"[建筑升级 {initial_label}] 未找到绿色六边形升级按钮，无法打开升级面板"
-                        + (f"（当前画面文字: {', '.join(seen2)}）" if seen2 else "。"),
+                        + (f"（主画面文字: {', '.join(seen_show)}）" if seen_show else "。"),
                     )
                     return "not_found"
 
