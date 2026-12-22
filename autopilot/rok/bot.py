@@ -1155,46 +1155,116 @@ class RoKTaskBot:
     # High-Level Tasks
     # =========================================================================
 
-    def task_tutorial(self, max_steps: int = 25) -> None:
-        """Zero-screenshot newbie tutorial handler: bilingual relaxed OCR + Spotlight dark-mask detection."""
-        self._set_task("自动过新手教程")
-        self._log("INFO", ">>> 开始任务：自动过新手教程")
-        idle_streak = 0
-        for _ in range(max_steps):
-            frame = self._capture()
-            items = self._ocr_items(frame)
-            self._check_safety_guards(frame, items)
+    def _find_tutorial_dialog(self, frame: np.ndarray) -> Optional[tuple[int, int]]:
+        """Detect the advisor dialogue box (large cream panel along the bottom, animated ">" arrow at its
+        bottom-right; tapping anywhere advances). Returns a safe tap point in frame px, or None."""
+        import cv2
 
-            # 1. Skip cutscene
-            hit = self._find_regex_in_items(items, r"跳过|\bSkip\b")
+        if frame is None or frame.ndim != 3:
+            return None
+        h, w = frame.shape[:2]
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        cream = cv2.inRange(hsv, (5, 8, 205), (30, 70, 255))
+        y0, y1, x0, x1 = int(0.65 * h), h, int(0.13 * w), int(0.87 * w)
+        bottom = float(cream[y0:y1, x0:x1].mean()) / 255.0
+        top = float(cream[: int(0.65 * h)].mean()) / 255.0
+        if bottom < 0.35 or top > 0.06:
+            return None
+        return int(0.80 * w), int(0.84 * h)
+
+    def task_tutorial(self, max_steps: int = 300) -> None:
+        """Newbie tutorial handler (long, multi-stage): advisor dialogues, Skip/confirm buttons, spotlight cut-outs.
+
+        Reads the dialogue text with OCR (logged for understanding the stage), taps through dialogue boxes
+        (the animated arrow at the bottom-right needs a screen tap), follows "click ..." hints, and only ends
+        after the screen has shown nothing tutorial-like for several consecutive checks.
+        """
+        self._set_task("自动过新手教程")
+        self._log("INFO", ">>> 开始任务：自动过新手教程（对话框点屏继续 + OCR 理解引导）")
+        idle_streak = 0
+        steps_done = 0
+        last_text = ""
+        same_text_taps = 0
+        btn_re = (
+            r"(?:领取|确定|确认|继续|前往|建造|升级|免费|开始|完成|跳过|好的|知道了|"
+            r"\bClaim\b|\bConfirm\b|\bContinue\b|\bGo\b|\bBuild\b|\bUpgrade\b|\bFree\b|\bStart\b|\bSkip\b|\bOK\b)"
+        )
+        for _ in range(max(1, max_steps)):
+            self._check_control()
+            frame = self._capture()
+            items = self._ocr_items(frame, min_conf=0.32)
+            self._check_safety_guards(frame, items)
+            h, w = frame.shape[:2]
+
+            # 1. Skip cutscene / short bilingual button words (ignore words inside long sentences)
+            short_items = [it for it in items if len(self._normalize_ocr_text(it.text)) <= 8]
+            hit = self._find_regex_in_items(short_items, r"跳过|跳過|\bSkip\b")
             if hit is None:
-                # 2. Generic tutorial action buttons
-                hit = self._find_regex_in_items(
-                    items,
-                    r"(?:领取|确定|确认|继续|前往|建造|升级|免费|开始|完成|"
-                    r"\bClaim\b|\bConfirm\b|\bContinue\b|\bGo\b|\bBuild\b|\bUpgrade\b|\bFree\b|\bStart\b)",
-                )
+                hit = self._find_regex_in_items(short_items, btn_re)
             if hit is not None and hit.center is not None:
                 self._emit_frame(frame, [hit])
                 self.driver.tap(hit.center[0], hit.center[1], jitter=4)
                 self._log("SUCCESS", f"[新手教程] 点击文字按钮【{hit.text}】")
                 idle_streak = 0
+                steps_done += 1
                 self._sleep(1.0)
                 continue
 
-            # 3. Dark spotlight tutorial cutout detection
+            # 2. Advisor dialogue box with animated arrow -> tap the screen to continue
+            dlg = self._find_tutorial_dialog(frame)
+            if dlg is not None:
+                dlg_text = "".join(
+                    it.text for it in items if it.center is not None and it.center[1] > 0.62 * h and len(it.text) >= 2
+                )
+                speaker = self._find_regex_in_items(
+                    [it for it in items if it.center is not None and it.center[1] > 0.55 * h and len(it.text) <= 6],
+                    r"顾问|顧問|Advisor|Elder|长老|Commander",
+                )
+                if dlg_text and dlg_text == last_text:
+                    same_text_taps += 1
+                else:
+                    same_text_taps = 0
+                    if dlg_text:
+                        self._log("INFO", f"[新手教程] 对话{('·' + speaker.text) if speaker else ''}：{dlg_text[:60]}")
+                last_text = dlg_text
+                if same_text_taps >= 12:
+                    self._log("WARN", "[新手教程] 同一段对话连续点击多次仍未前进，结束本次教程处理，交给下一任务。")
+                    break
+                self._emit_frame(frame, [])
+                self.driver.tap(dlg[0], dlg[1], jitter=12)
+                idle_streak = 0
+                steps_done += 1
+                self._sleep(0.9)
+                continue
+
+            # 3. Instruction hints: "点击/请点击/Tap ..." + dark spotlight cut-out
             spot = find_tutorial_spotlight(frame, min_dim_ratio=0.48)
             if spot.found and spot.center is not None:
+                hint = self._find_regex_in_items(items, r"点击|請點擊|请点击|拖动|\bTap\b|\bClick\b")
                 self._emit_frame(frame, [spot])
                 self.driver.tap(spot.center[0], spot.center[1], jitter=3)
-                self._log("SUCCESS", f"[新手教程] 检测到黑底聚光灯高亮区域 -> 点击 {spot.center}")
+                self._log(
+                    "SUCCESS",
+                    f"[新手教程] 聚光灯高亮区域 -> 点击 {spot.center}" + (f"（提示：{hint.text}）" if hint else ""),
+                )
                 idle_streak = 0
+                steps_done += 1
                 self._sleep(1.0)
+                continue
+
+            # 4. "点击屏幕继续 / Tap to continue" prompt without a dialogue box
+            cont = self._find_regex_in_items(items, r"点击(?:屏幕)?继续|点击任意|Tap\s*to\s*continue|轻触")
+            if cont is not None:
+                self.driver.tap(w // 2, int(0.5 * h), jitter=20)
+                self._log("INFO", f"[新手教程] 检测到提示【{cont.text}】，点击屏幕继续。")
+                idle_streak = 0
+                steps_done += 1
+                self._sleep(0.9)
                 continue
 
             idle_streak += 1
-            if idle_streak >= 3:
-                self._log("INFO", "[新手教程] 画面已无待处理教程引导，进入下一任务。")
+            if idle_streak >= 6:
+                self._log("INFO", f"[新手教程] 画面已连续无教程引导，结束（共处理 {steps_done} 步）。")
                 break
             self._sleep(0.8)
 

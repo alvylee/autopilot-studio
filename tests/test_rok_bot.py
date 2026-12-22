@@ -1532,3 +1532,48 @@ def test_train_task_taps_rightmost_blue_hex_and_skips_busy_camp(monkeypatch) -> 
 
     n, taps = run("camp_ring_2.png", "siege")  # gold speed-up in the ring -> busy, no train tap
     assert n == 0 and (850, 488) not in taps
+
+
+def test_tutorial_advisor_dialog_detected_and_advances_without_clicking_long_sentence(monkeypatch) -> None:
+    import cv2
+    from pathlib import Path
+
+    fx = Path(__file__).parent / "fixtures"
+    dlg_frame = cv2.imread(str(fx / "tutorial_dialog.png"))
+    home_frame = cv2.imread(str(fx / "camp_ring_1.png"))
+
+    state = {"phase": "dialog"}
+    logs: list[str] = []
+
+    def on_tap(x: int, y: int) -> None:
+        if state["phase"] == "dialog":
+            state["phase"] = "done"
+
+    drv = _ScriptedDriver(
+        on_tap=on_tap,
+        frame_fn=lambda: dlg_frame.copy() if state["phase"] == "dialog" else home_frame.copy(),
+    )
+    bot = RoKTaskBot(driver=drv)
+    assert bot._find_tutorial_dialog(dlg_frame) is not None
+    assert bot._find_tutorial_dialog(home_frame) is None
+
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_log", lambda lvl, msg: logs.append(f"[{lvl}] {msg}"))
+    monkeypatch.setattr(
+        bot,
+        "_ocr_items",
+        lambda _f, roi_1280=None, min_conf=0.32: (
+            [
+                _make_item("顾问", 240, 500),
+                _make_item("真是令人痛心，可是我们现在兵寡势微，只能继续收留村民了。", 580, 590),
+            ]
+            if state["phase"] == "dialog"
+            else []
+        ),
+    )
+
+    bot.task_tutorial(max_steps=15)
+    assert state["phase"] == "done"
+    assert len(drv.taps) == 1
+    assert drv.taps[0][0] > 900 and drv.taps[0][1] > 500
+    assert any("顾问" in m and "对话" in m for m in logs)
