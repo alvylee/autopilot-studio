@@ -1461,3 +1461,15 @@ def test_find_blue_flask_hex_in_real_academy_ring_screenshot():
     hit = bot._find_blue_hex_research(frame)
     assert hit is not None and hit.center is not None
     assert abs(hit.center[0] - 656) <= 20 and abs(hit.center[1] - 402) <= 20
+
+
+def test_city_help_handshake_bubble_detected_in_screenshot_and_not_in_academy_ring():
+    import cv2
+    from pathlib import Path
+
+    fx = Path(__file__).parent / "fixtures"
+    bot = RoKTaskBot(driver=None)
+    hit = bot._find_city_help_bubble_fast(cv2.imread(str(fx / "city_help_bubble.png")))
+    assert hit is not None and hit.center is not None
+    assert abs(hit.center[0] - 519) <= 15 and abs(hit.center[1] - 193) <= 15
+    assert bot._find_city_help_bubble_fast(cv2.imread(str(fx / "academy_ring.png"))) is None

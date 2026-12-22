@@ -2914,7 +2914,7 @@ class RoKTaskBot:
         """Locate a floating Alliance Help / Request Help handshake bubble in Home City."""
         roi_city = (80, 100, 1120, 560)
         tpl_hit = self._match_templates(
-            frame, ("city_help_bubble.png",), threshold=0.78, roi_1280=roi_city
+            frame, ("city_help_bubble2.png", "city_help_bubble.png"), threshold=0.78, roi_1280=roi_city
         )
         if tpl_hit is not None:
             return tpl_hit
@@ -2924,6 +2924,12 @@ class RoKTaskBot:
         return self._find_regex_in_items(
             [it for it in items if len(self._normalize_ocr_text(it.text)) <= 12],
             r"^(?:求助|联盟求助|请求帮助|Request\s*Help)$",
+        )
+
+    def _find_city_help_bubble_fast(self, frame: np.ndarray) -> Optional[MatchResult]:
+        """Template-only handshake bubble check (no OCR) for cheap per-task polling."""
+        return self._match_templates(
+            frame, ("city_help_bubble2.png", "city_help_bubble.png"), threshold=0.78, roi_1280=(80, 100, 1120, 560)
         )
 
     def _tap_visible_help_bubbles(self, max_taps: int = 5, log_prefix: str = "[联盟求助]") -> int:
@@ -2980,6 +2986,15 @@ class RoKTaskBot:
     def _run_task_safely(self, label: str, fn: Callable[[], object]) -> tuple[bool, object]:
         """Run one task with fault isolation: any non-abort failure skips to the next task instead of stopping."""
         self._check_control()
+        if self.config.enable_alliance_request and fn != self.task_request_alliance_help:
+            try:
+                f0 = self._capture()
+                if self.detect_gui_state(f0)[0] == "HOME" and self._find_city_help_bubble_fast(f0) is not None:
+                    self._tap_visible_help_bubbles(max_taps=3, log_prefix="[联盟求助·及时]")
+            except _BotAborted:
+                raise
+            except Exception:
+                pass
         try:
             return True, fn()
         except _BotAborted:
