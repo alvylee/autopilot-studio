@@ -1070,3 +1070,177 @@ def test_upgrade_tech_skips_when_already_researching(monkeypatch) -> None:
     assert bot.task_upgrade_tech() is False
     assert len(driver.taps) == 1
 
+
+def test_gather_raises_from_lv1_to_high_level_and_rejects_far_march(monkeypatch) -> None:
+    """When Search opens at Lv.1, Auto-Max raises via '+' to Lv.6; if Lv.6 march is 08:30 (>3m), cancels, recenters Home City, steps down to Lv.5 (00:42), and dispatches."""
+    state = {"screen": "world_map", "lv": 1, "recenter_calls": 0, "marched_levels": []}
+
+    base_map = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(base_map, "home_button_0.png", 20, 620)
+
+    inc_cx, inc_cy = 565, 405
+    dec_cx, dec_cy = 335, 405
+
+    def make_search_frame(lv: int) -> np.ndarray:
+        img = np.full((720, 1280, 3), 42, dtype=np.uint8)
+        if lv < 6:
+            _paste_tpl(img, "increasing_button.png", inc_cx - 15, inc_cy - 15)
+        if lv > 1:
+            _paste_tpl(img, "decreasing_button.png", dec_cx - 15, dec_cy - 15)
+        return img
+
+    def make_frame() -> np.ndarray:
+        if state["screen"] == "search_open":
+            return make_search_frame(state["lv"])
+        return base_map
+
+    def on_tap(x: int, y: int) -> None:
+        s = state["screen"]
+        if s == "world_map" and abs(x - POS_MAGNIFIER[0]) < 30 and abs(y - POS_MAGNIFIER[1]) < 30:
+            state["screen"] = "search_open"
+        elif s == "search_open":
+            if abs(x - inc_cx) < 25 and abs(y - inc_cy) < 25:
+                state["lv"] = min(6, state["lv"] + 1)
+            elif abs(x - dec_cx) < 25 and abs(y - dec_cy) < 25:
+                state["lv"] = max(1, state["lv"] - 1)
+            elif abs(x - 450) < 40 and abs(y - 455) < 40:
+                state["screen"] = "node_centered"
+        elif s == "node_centered" and abs(x - POS_MAP_CENTER[0]) < 30 and abs(y - POS_MAP_CENTER[1]) < 30:
+            state["screen"] = "node_popup"
+        elif s == "node_popup" and abs(x - 900) < 40 and abs(y - 500) < 40:
+            state["screen"] = "troop_select"
+        elif s == "troop_select" and abs(x - 1020) < 40 and abs(y - 200) < 40:
+            state["screen"] = "march_confirm"
+        elif s == "march_confirm" and abs(x - 980) < 40 and abs(y - 620) < 40:
+            state["marched_levels"].append(state["lv"])
+            state["screen"] = "world_map"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            enable_gather=True,
+            gather_resource="food",
+            gather_rounds=1,
+            gather_level=0,  # Auto-Max
+            gather_max_march_minutes=3.0,
+        ),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+
+    def fake_dismiss(max_taps: int = 2) -> None:
+        if state["screen"] == "march_confirm":
+            state["screen"] = "world_map"
+
+    def fake_home_city() -> bool:
+        state["recenter_calls"] += 1
+        state["screen"] = "world_map"
+        return True
+
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", fake_dismiss)
+    monkeypatch.setattr(bot, "_ensure_home_city", fake_home_city)
+    monkeypatch.setattr(
+        bot,
+        "detect_gui_state",
+        lambda _f: ("MAP", None) if state["screen"] == "world_map" else ("UNKNOWN", None),
+    )
+
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+        s = state["screen"]
+        if s == "search_open":
+            return [
+                _make_item("农田", 450, 640),
+                _make_item(f"{state['lv']}级", 450, 355),
+                _make_item("搜索", 450, 455),
+            ]
+        if s == "node_popup":
+            return [_make_item(f"Lv.{state['lv']} 农田", 860, 220), _make_item("采集", 900, 500)]
+        if s == "troop_select":
+            return [_make_item("创建部队", 1020, 200)]
+        if s == "march_confirm":
+            # Lv.6 is 08:30 away (>3m -> MUST reject!); Lv.5 is 00:42 away (<=3m -> dispatch!)
+            t_str = "08:30" if state["lv"] >= 6 else "00:42"
+            return [_make_item(f"行军 {t_str}", 980, 620)]
+        return []
+
+    monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+
+    dispatched = bot.task_gather_resource()
+    assert dispatched == 1
+    assert state["marched_levels"] == [5]
+    assert state["recenter_calls"] >= 1
+
+
+def test_gather_explicit_target_level_sets_exact_level(monkeypatch) -> None:
+    """When gather_level=4 and Search opens at Lv.1, bot clicks '+' 3 times to reach Lv.4 and dispatches."""
+    state = {"screen": "world_map", "lv": 1, "searched_lv": None}
+    inc_cx, inc_cy = 565, 405
+    dec_cx, dec_cy = 335, 405
+
+    def make_frame() -> np.ndarray:
+        img = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        if state["screen"] == "search_open":
+            if state["lv"] < 6:
+                _paste_tpl(img, "increasing_button.png", inc_cx - 15, inc_cy - 15)
+            if state["lv"] > 1:
+                _paste_tpl(img, "decreasing_button.png", dec_cx - 15, dec_cy - 15)
+        return img
+
+    def on_tap(x: int, y: int) -> None:
+        s = state["screen"]
+        if s == "world_map" and abs(x - POS_MAGNIFIER[0]) < 30 and abs(y - POS_MAGNIFIER[1]) < 30:
+            state["screen"] = "search_open"
+        elif s == "search_open":
+            if abs(x - inc_cx) < 25 and abs(y - inc_cy) < 25:
+                state["lv"] = min(6, state["lv"] + 1)
+            elif abs(x - dec_cx) < 25 and abs(y - dec_cy) < 25:
+                state["lv"] = max(1, state["lv"] - 1)
+            elif abs(x - 450) < 40 and abs(y - 455) < 40:
+                state["searched_lv"] = state["lv"]
+                state["screen"] = "node_centered"
+        elif s == "node_centered" and abs(x - POS_MAP_CENTER[0]) < 30:
+            state["screen"] = "node_popup"
+        elif s == "node_popup" and abs(x - 900) < 40:
+            state["screen"] = "troop_select"
+        elif s == "troop_select" and abs(x - 1020) < 40:
+            state["screen"] = "march_confirm"
+        elif s == "march_confirm" and abs(x - 980) < 40:
+            state["screen"] = "world_map"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            enable_gather=True,
+            gather_resource="food",
+            gather_rounds=1,
+            gather_level=4,
+            gather_max_march_minutes=3.0,
+        ),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(
+        bot,
+        "detect_gui_state",
+        lambda _f: ("MAP", None) if state["screen"] == "world_map" else ("UNKNOWN", None),
+    )
+
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+        s = state["screen"]
+        if s == "search_open":
+            return [_make_item(f"Lv.{state['lv']}", 450, 355), _make_item("Search", 450, 455)]
+        if s == "node_popup":
+            return [_make_item("Lv.4 Cropland", 860, 220), _make_item("Gather", 900, 500)]
+        if s == "troop_select":
+            return [_make_item("New Troops", 1020, 200)]
+        if s == "march_confirm":
+            return [_make_item("March 01:10", 980, 620)]
+        return []
+
+    monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+
+    assert bot.task_gather_resource() == 1
+    assert state["searched_lv"] == 4
+
+

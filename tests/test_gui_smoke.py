@@ -50,10 +50,14 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     win._simple_panel._barb_rounds_spin.setValue(4)
     win._simple_panel._gather_res_cb.setCurrentIndex(2)  # wood
     win._simple_panel._gather_rounds_spin.setValue(2)
+    win._simple_panel._gather_level_cb.setCurrentIndex(3)  # Lv.5
+    win._simple_panel._gather_max_march_spin.setValue(4)
     cfg = win._simple_panel.build_rok_config()
     assert cfg.enable_gather is True
     assert cfg.gather_resource == "wood"
     assert cfg.gather_rounds == 2
+    assert cfg.gather_level == 5
+    assert cfg.gather_max_march_minutes == 4.0
     assert cfg.enable_barbarians is True
     assert cfg.barbarian_rounds == 4
     assert cfg.enable_upgrade is True

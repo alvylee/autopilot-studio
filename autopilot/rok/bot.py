@@ -79,6 +79,8 @@ class RoKConfig:
     enable_gather: bool = True
     gather_resource: str = "cycle"  # "cycle" | "food" | "wood" | "stone" | "gold"
     gather_rounds: int = 3
+    gather_level: int = 0  # 0 = auto max (raise to max then step down if needed), 1..7 = explicit start level
+    gather_max_march_minutes: float = 3.0  # 0 = unlimited; cancel & retry nearby level if travel time exceeds limit
 
     enable_barbarians: bool = False
     barbarian_rounds: int = 2
@@ -567,8 +569,8 @@ class RoKTaskBot:
     def _is_search_panel_open(self, frame: np.ndarray) -> bool:
         if self._match_templates(
             frame,
-            ("resource_search_button.png", "decreasing_button.png"),
-            threshold=0.72,
+            ("resource_search_button.png", "decreasing_button.png", "increasing_button.png"),
+            threshold=0.70,
             roi_1280=ROI_SEARCH_PANEL,
         ) is not None:
             return True
@@ -677,6 +679,37 @@ class RoKTaskBot:
         else:
             self._tap_ref(*POS_MENU_TOGGLE, wait_after=0.8)
 
+    def _match_search_pm_button(
+        self, frame: np.ndarray, kind: str, roi_1280: tuple[int, int, int, int]
+    ) -> Optional[MatchResult]:
+        """Match '+' ('inc') or '-' ('dec') on the Search panel and strictly disambiguate them.
+
+        Because '+' and '-' share the same cyan square + horizontal dark bar, cross-correlation
+        between them is ~0.67. Checking the opposite template on the exact matched patch prevents
+        '+' from ever matching '-' when maxed out (or '-' matching '+' at Lv.1).
+        """
+        tpl = "increasing_button.png" if kind == "inc" else "decreasing_button.png"
+        opp = "decreasing_button.png" if kind == "inc" else "increasing_button.png"
+        hit = self._match_templates(frame, (tpl,), threshold=0.78, roi_1280=roi_1280)
+        if hit is None or hit.center is None:
+            return None
+        h, w = frame.shape[:2]
+        pad = max(6, int(round(8 * w / float(REF_W))))
+        x0 = max(0, hit.rect.x - pad)
+        y0 = max(0, hit.rect.y - pad)
+        x1 = min(w, hit.rect.x + hit.rect.w + pad)
+        y1 = min(h, hit.rect.y + hit.rect.h + pad)
+        local_roi_1280 = (
+            int(x0 * REF_W / float(w)),
+            int(y0 * REF_H / float(h)),
+            max(1, int((x1 - x0) * REF_W / float(w))),
+            max(1, int((y1 - y0) * REF_H / float(h))),
+        )
+        opp_hit = self._match_templates(frame, (opp,), threshold=0.55, roi_1280=local_roi_1280)
+        if opp_hit is not None and opp_hit.confidence >= hit.confidence - 0.05:
+            return None
+        return hit
+
     def _step_down_search_level(
         self,
         frame: np.ndarray,
@@ -684,9 +717,7 @@ class RoKTaskBot:
         tab_pos: tuple[int, int],
     ) -> None:
         """Tap the level minus (-) button using decreasing_button.png template with smart fallback."""
-        dec_hit = self._match_templates(
-            frame, ("decreasing_button.png",), threshold=0.72, roi_1280=ROI_SEARCH_PANEL
-        )
+        dec_hit = self._match_search_pm_button(frame, "dec", roi_1280=ROI_SEARCH_PANEL)
         if dec_hit is not None and dec_hit.center is not None:
             self._emit_frame(frame, [dec_hit])
             self.driver.tap(dec_hit.center[0], dec_hit.center[1], jitter=3)
@@ -700,6 +731,216 @@ class RoKTaskBot:
             self._sleep(0.45)
             return
         self._tap_ref(tab_pos[0] - 95, 535, wait_after=0.45)
+
+    def _read_search_panel_level(
+        self, frame: np.ndarray, tab_pos: tuple[int, int]
+    ) -> Optional[int]:
+        """Read the currently selected resource node level (1..9) on the World Map Search panel."""
+        col_x = max(80, min(REF_W - 440, tab_pos[0] - 210))
+        for roi in ((col_x, 240, 420, 340), (110, 240, 1060, 340)):
+            items = self._ocr_items(frame, roi_1280=roi, min_conf=0.35)
+            for it in items:
+                norm = self._normalize_ocr_text(it.text)
+                m = re.search(r"(?:Lv\.?\s*|Level\s*|等级\s*)(\d+)", norm, flags=re.IGNORECASE)
+                if not m:
+                    m = re.search(r"(?<!\d)(\d+)\s*级", norm)
+                if m:
+                    lv = int(m.group(1))
+                    if 1 <= lv <= 9:
+                        return lv
+        return None
+
+    def _set_gather_search_level(
+        self, target_level: int, tab_pos: tuple[int, int]
+    ) -> Optional[int]:
+        """Adjust the World Map Search panel resource level BEFORE tapping Search.
+
+        - `target_level <= 0`: Auto-Max mode — raises level via `+` (`increasing_button.png`) until maxed
+          so inner-zone players never stay stuck searching distant Lv.1 nodes.
+        - `1 <= target_level <= 8`: Sets the slider to the exact requested starting level via OCR-guided
+          or template-guided `+`/`-` taps.
+        Returns the last observed level if known, else None.
+        """
+        col_x = max(80, min(REF_W - 480, tab_pos[0] - 240))
+        roi_col = (col_x, 280, 480, 330)
+
+        def _match_btn(tpl_name: str, f: np.ndarray) -> Optional[MatchResult]:
+            kind = "inc" if "increasing" in tpl_name else "dec"
+            return self._match_search_pm_button(f, kind, roi_1280=roi_col) or self._match_search_pm_button(
+                f, kind, roi_1280=ROI_SEARCH_PANEL
+            )
+
+        def _find_search_anchor(f: np.ndarray) -> Optional[MatchResult]:
+            hit = self._match_templates(
+                f, ("resource_search_button.png",), threshold=0.70, roi_1280=ROI_SEARCH_PANEL
+            )
+            if hit is not None:
+                return hit
+            items = self._ocr_items(f, roi_1280=ROI_SEARCH_PANEL, min_conf=0.38)
+            return self._find_regex_in_items(
+                items, r"(?:搜索|\bSearch\b)", exclude_pattern=r"Player|玩家|Alliance|联盟"
+            )
+
+        def _fallback_pt(kind: str, f: np.ndarray, opp_hit: Optional[MatchResult]) -> Optional[tuple[int, int]]:
+            h, w = f.shape[:2]
+            if opp_hit is not None and opp_hit.center is not None:
+                dx = int(round(225 * w / float(REF_W)))
+                nx = opp_hit.center[0] + dx if kind == "inc" else opp_hit.center[0] - dx
+                return (max(10, min(w - 10, nx)), opp_hit.center[1])
+            s_hit = _find_search_anchor(f)
+            if s_hit is not None and s_hit.center is not None:
+                dx = int(round(115 * w / float(REF_W)))
+                dy = int(round(48 * h / float(REF_H)))
+                nx = s_hit.center[0] + dx if kind == "inc" else s_hit.center[0] - dx
+                ny = s_hit.center[1] - dy
+                return (max(10, min(w - 10, nx)), max(10, ny))
+            return None
+
+        frame = self._capture()
+        cur_lv = self._read_search_panel_level(frame, tab_pos)
+        inc_hit = _match_btn("increasing_button.png", frame)
+        dec_hit = _match_btn("decreasing_button.png", frame)
+
+        # Case 1: Auto-Max (target_level <= 0) — tap '+' until maxed out
+        if target_level <= 0:
+            if inc_hit is None and dec_hit is not None and (cur_lv is None or cur_lv >= 5):
+                self._log(
+                    "INFO",
+                    f"[野外采集] 搜索面板已处于最高矿级"
+                    + (f"（Lv.{cur_lv}）" if cur_lv is not None else "。"),
+                )
+                return cur_lv
+            if inc_hit is None and cur_lv is None:
+                return None
+
+            start_lv = cur_lv
+            taps = 0
+            used_tpl_inc = False
+            for _ in range(7):
+                self._check_control()
+                inc_hit = _match_btn("increasing_button.png", frame)
+                if inc_hit is not None and inc_hit.center is not None:
+                    used_tpl_inc = True
+                    self._emit_frame(frame, [inc_hit])
+                    self.driver.tap(inc_hit.center[0], inc_hit.center[1], jitter=2)
+                else:
+                    if used_tpl_inc:
+                        # '+' disappeared/greyed out -> reached maximum available level!
+                        break
+                    pt = _fallback_pt("inc", frame, dec_hit)
+                    if pt is None:
+                        break
+                    self.driver.tap(pt[0], pt[1], jitter=2)
+
+                taps += 1
+                self._sleep(0.28)
+                frame = self._capture()
+                new_lv = self._read_search_panel_level(frame, tab_pos)
+                if cur_lv is not None and new_lv is not None:
+                    if new_lv <= cur_lv:
+                        cur_lv = new_lv
+                        break
+                    cur_lv = new_lv
+                elif new_lv is not None:
+                    cur_lv = new_lv
+
+            if taps > 0:
+                lv_desc = (
+                    f"Lv.{start_lv} → Lv.{cur_lv}"
+                    if (start_lv is not None and cur_lv is not None)
+                    else (f"Lv.{cur_lv}" if cur_lv is not None else f"点击 + 号 {taps} 次")
+                )
+                self._log("INFO", f"[野外采集] 已将采集搜索等级拉至最高级（{lv_desc}）。")
+            return cur_lv
+
+        # Case 2: Explicit target level (1..8)
+        desired = max(1, min(8, int(target_level)))
+        if cur_lv is not None:
+            start_lv = cur_lv
+            if cur_lv == desired:
+                self._log("INFO", f"[野外采集] 当前搜索等级已为 Lv.{cur_lv}。")
+                return cur_lv
+            kind = "inc" if desired > cur_lv else "dec"
+            tpl_name = "increasing_button.png" if kind == "inc" else "decreasing_button.png"
+            opp_name = "decreasing_button.png" if kind == "inc" else "increasing_button.png"
+            steps = abs(desired - cur_lv)
+            for _ in range(steps):
+                self._check_control()
+                btn = _match_btn(tpl_name, frame)
+                if btn is not None and btn.center is not None:
+                    self._emit_frame(frame, [btn])
+                    self.driver.tap(btn.center[0], btn.center[1], jitter=2)
+                else:
+                    opp = _match_btn(opp_name, frame)
+                    pt = _fallback_pt(kind, frame, opp)
+                    if pt is None:
+                        break
+                    self.driver.tap(pt[0], pt[1], jitter=2)
+                self._sleep(0.28)
+                frame = self._capture()
+                new_lv = self._read_search_panel_level(frame, tab_pos)
+                if new_lv is not None:
+                    if (kind == "inc" and new_lv <= cur_lv) or (kind == "dec" and new_lv >= cur_lv):
+                        cur_lv = new_lv
+                        break
+                    cur_lv = new_lv
+                    if cur_lv == desired:
+                        break
+            self._log(
+                "INFO",
+                f"[野外采集] 已调整采集搜索等级：Lv.{start_lv} → Lv.{cur_lv}（目标 Lv.{desired}）。",
+            )
+            return cur_lv
+
+        # Fallback when OCR couldn't read level text, using +/- template visibility
+        if inc_hit is None and dec_hit is None:
+            return None
+        if desired >= 6 and inc_hit is not None:
+            for _ in range(6):
+                btn = _match_btn("increasing_button.png", frame)
+                if btn is None or btn.center is None:
+                    break
+                self.driver.tap(btn.center[0], btn.center[1], jitter=2)
+                self._sleep(0.25)
+                frame = self._capture()
+            self._log("INFO", f"[野外采集] 已通过 + 按钮将搜索等级调至最高级（目标 Lv.{desired}）。")
+            return desired
+
+        # Reset down to Lv.1 via '-', then step up (desired - 1) times via '+'
+        for _ in range(6):
+            btn = _match_btn("decreasing_button.png", frame)
+            if btn is None or btn.center is None:
+                break
+            self.driver.tap(btn.center[0], btn.center[1], jitter=2)
+            self._sleep(0.22)
+            frame = self._capture()
+        for _ in range(desired - 1):
+            btn = _match_btn("increasing_button.png", frame)
+            if btn is None or btn.center is None:
+                break
+            self.driver.tap(btn.center[0], btn.center[1], jitter=2)
+            self._sleep(0.22)
+            frame = self._capture()
+        self._log("INFO", f"[野外采集] 已通过 +/- 按钮将搜索等级设为 Lv.{desired}。")
+        return desired
+
+    def _parse_march_time_seconds(self, items: list[MatchResult]) -> Optional[int]:
+        """Extract march travel duration in seconds (HH:MM:SS or MM:SS) from March button OCR items."""
+        for it in items:
+            norm = self._normalize_ocr_text(it.text)
+            m = re.search(r"(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*[:：]\s*(\d{2}))?(?!\d)", norm)
+            if not m:
+                continue
+            p1, p2, p3 = int(m.group(1)), int(m.group(2)), m.group(3)
+            if p3 is not None:
+                h, mins, secs = p1, p2, int(p3)
+                if mins < 60 and secs < 60:
+                    return h * 3600 + mins * 60 + secs
+            else:
+                mins, secs = p1, p2
+                if secs < 60:
+                    return mins * 60 + secs
+        return None
 
     def _read_march_queue_count(self, frame: np.ndarray) -> Optional[tuple[int, int]]:
         """Read right-side march queue indicator (e.g. '2/2', '3/5') via OCR, inspired by OSROKBOT."""
@@ -982,9 +1223,15 @@ class RoKTaskBot:
         return None
 
     def task_gather_resource(self) -> int:
-        """Search and dispatch gathering troops using GuiDetector + hybrid template/OCR + cyan button + fallbacks."""
+        """Search and dispatch gathering troops with target-level control, Home City recentering, and march-time guard."""
         self._set_task("自动野外采集")
-        self._log("INFO", f">>> 开始任务：自动野外采集（计划派出 {self.config.gather_rounds} 队）")
+        lv_label = "最高级优先" if self.config.gather_level <= 0 else f"Lv.{self.config.gather_level}起"
+        max_m = float(self.config.gather_max_march_minutes)
+        dist_label = f"最远{max_m:g}分钟" if max_m > 0 else "距离不限"
+        self._log(
+            "INFO",
+            f">>> 开始任务：自动野外采集（计划派出 {self.config.gather_rounds} 队 · {lv_label} · {dist_label}）",
+        )
 
         resource_tabs = {
             "food": ("农田/粮食", POS_TAB_FOOD),
@@ -994,8 +1241,12 @@ class RoKTaskBot:
         }
         cycle_order = ["food", "wood", "stone", "gold"]
         dispatched = 0
+        camera_drifted = False
+        all_queues_full = False
 
         for r in range(max(1, self.config.gather_rounds)):
+            if all_queues_full:
+                break
             self._check_control()
             res_key = (
                 cycle_order[(self._gather_cycle_idx + r) % len(cycle_order)]
@@ -1003,169 +1254,223 @@ class RoKTaskBot:
                 else self.config.gather_resource
             )
             res_name, tab_pos = resource_tabs.get(res_key, ("农田/粮食", POS_TAB_FOOD))
-            self._log("INFO", f"[野外采集 第{r + 1}/{self.config.gather_rounds}队] 正在搜索【{res_name}】...")
+            squad_target_level = int(self.config.gather_level)
 
-            # Fast check: if already on World Map and march queue bar shows full (e.g. 2/2, 5/5), stop early
-            pre_frame = self._capture()
-            pre_state, _ = self.detect_gui_state(pre_frame)
-            if pre_state == "MAP":
-                q_pre = self._read_march_queue_count(pre_frame)
-                if q_pre is not None and q_pre[0] >= q_pre[1] > 0:
-                    self._log("INFO", f"[野外采集] 行军队列已满 ({q_pre[0]}/{q_pre[1]})，跳过采集搜索。")
+            for dist_retry in range(3):
+                self._check_control()
+                if dist_retry == 0:
+                    self._log("INFO", f"[野外采集 第{r + 1}/{self.config.gather_rounds}队] 正在搜索【{res_name}】...")
+
+                # Fast check: if already on World Map and march queue bar shows full (e.g. 2/2, 5/5), stop early
+                pre_frame = self._capture()
+                pre_state, _ = self.detect_gui_state(pre_frame)
+                if pre_state == "MAP":
+                    q_pre = self._read_march_queue_count(pre_frame)
+                    if q_pre is not None and q_pre[0] >= q_pre[1] > 0:
+                        self._log("INFO", f"[野外采集] 行军队列已满 ({q_pre[0]}/{q_pre[1]})，跳过采集搜索。")
+                        all_queues_full = True
+                        break
+
+                # Recenter camera on Home City after previous map pans so searches radiate from our city
+                if camera_drifted:
+                    self._log("INFO", "[野外采集] 返回主城重置搜索圆心，优先查找主城附近矿点...")
+                    self._ensure_home_city()
+                    camera_drifted = False
+
+                if not self._ensure_world_map_search_open():
+                    self._log("WARN", "[野外采集] 未能打开野外搜索面板，跳过本轮。")
+                    all_queues_full = True
                     break
 
-            if not self._ensure_world_map_search_open():
-                self._log("WARN", "[野外采集] 未能打开野外搜索面板，跳过本轮。")
-                break
+                # Select resource tab on bottom bar (450/640/830/1030, 640)
+                self._tap_ref(*tab_pos, wait_after=0.6)
 
-            # Select resource tab on bottom bar (450/640/830/1030, 640)
-            self._tap_ref(*tab_pos, wait_after=0.6)
+                # Adjust resource level BEFORE searching (prevents getting stuck searching distant Lv.1 nodes!)
+                active_lv = self._set_gather_search_level(squad_target_level, tab_pos)
 
-            # Tap Search button (template `resource_search_button.png` OR relaxed OCR)
-            searched = False
-            for attempt in range(4):
-                search_hit = self._find_and_tap_button(
-                    ocr_pattern=r"(?:搜索|\bSearch\b)",
-                    exclude_pattern=r"Player|玩家|Alliance|联盟",
-                    templates=("resource_search_button.png",),
-                    tpl_threshold=0.72,
-                    roi_1280=ROI_SEARCH_PANEL,
-                    timeout=2.5,
-                    wait_after=1.8,
-                    label="搜索",
-                )
-                if search_hit is None:
+                # Tap Search button (template `resource_search_button.png` OR relaxed OCR)
+                searched = False
+                for attempt in range(6):
+                    search_hit = self._find_and_tap_button(
+                        ocr_pattern=r"(?:搜索|\bSearch\b)",
+                        exclude_pattern=r"Player|玩家|Alliance|联盟",
+                        templates=("resource_search_button.png",),
+                        tpl_threshold=0.72,
+                        roi_1280=ROI_SEARCH_PANEL,
+                        timeout=2.5,
+                        wait_after=1.8,
+                        label="搜索",
+                    )
+                    if search_hit is None:
+                        break
+                    after_frame = self._capture()
+                    if not self._is_search_panel_open(after_frame):
+                        searched = True
+                        camera_drifted = True
+                        break
+                    self._log("WARN", f"[野外采集] 当前等级未搜到【{res_name}】，降级重试 ({attempt + 1}/6)...")
+                    self._step_down_search_level(after_frame, search_hit, tab_pos)
+                    if active_lv is not None and active_lv > 1:
+                        active_lv -= 1
+
+                if not searched:
+                    self._dismiss_popups_safely(2)
                     break
-                after_frame = self._capture()
-                if not self._is_search_panel_open(after_frame):
-                    searched = True
-                    break
-                self._log("WARN", f"[野外采集] 当前等级未搜到【{res_name}】，降级重试 ({attempt + 1}/4)...")
-                self._step_down_search_level(after_frame, search_hit, tab_pos)
 
-            if not searched:
-                self._dismiss_popups_safely(2)
-                continue
-
-            # Let the world map camera pan settle, then try clicking exact screen center (640, 360) first
-            self._sleep(0.4)
-            frame_node = self._capture()
-            node_items: list[MatchResult] = []
-            node_popup_open = False
-            for pt in (POS_MAP_CENTER, (640, 320), (640, 390)):
-                self._tap_ref(*pt, wait_after=1.0)
+                # Let the world map camera pan settle, then try clicking exact screen center (640, 360) first
+                self._sleep(0.4)
                 frame_node = self._capture()
-                node_items = self._ocr_items(frame_node, roi_1280=(120, 100, 1100, 580))
-                if self._is_resource_node_popup_open(frame_node, node_items):
-                    node_popup_open = True
+                node_items: list[MatchResult] = []
+                node_popup_open = False
+                for pt in (POS_MAP_CENTER, (640, 320), (640, 390)):
+                    self._tap_ref(*pt, wait_after=1.0)
+                    frame_node = self._capture()
+                    node_items = self._ocr_items(frame_node, roi_1280=(120, 100, 1100, 580))
+                    if self._is_resource_node_popup_open(frame_node, node_items):
+                        node_popup_open = True
+                        break
+
+                # Check if all armies are already busy before tapping Gather
+                if self._is_all_armies_busy(frame_node, node_items):
+                    self._log("INFO", "[野外采集] 所有出征队列已满，结束本轮采集。")
+                    self._dismiss_popups_safely(2)
+                    all_queues_full = True
                     break
 
-            # Check if all armies are already busy before tapping Gather
-            if self._is_all_armies_busy(frame_node, node_items):
-                self._log("INFO", "[野外采集] 所有出征队列已满，结束本轮采集。")
-                self._dismiss_popups_safely(2)
-                break
+                # Tap "Gather / 采集" (template -> low-conf OCR -> cyan button -> fallback)
+                gather_hit = self._locate_and_tap_gather(frame_node, node_items, node_popup_open)
+                if gather_hit is None:
+                    seen_node = [self._normalize_ocr_text(it.text) for it in node_items if it.text.strip()][:8]
+                    self._log(
+                        "WARN",
+                        "[野外采集] 未检测到【采集/Gather】按钮（可能被占领或点偏），尝试下一轮"
+                        + (f"（当前画面文字: {', '.join(seen_node)}）" if seen_node else "。"),
+                    )
+                    break
 
-            # Tap "Gather / 采集" (template -> low-conf OCR -> cyan button -> fallback)
-            gather_hit = self._locate_and_tap_gather(frame_node, node_items, node_popup_open)
-            if gather_hit is None:
-                seen_node = [self._normalize_ocr_text(it.text) for it in node_items if it.text.strip()][:8]
-                self._log(
-                    "WARN",
-                    "[野外采集] 未检测到【采集/Gather】按钮（可能被占领或点偏），尝试下一轮"
-                    + (f"（当前画面文字: {', '.join(seen_node)}）" if seen_node else "。"),
-                )
-                continue
-
-            # Post-tap verification & single retry if still sitting on the resource node popup
-            frame_troop = self._capture()
-            troop_items = self._ocr_items(frame_troop, roi_1280=(200, 60, 1040, 620))
-            if self._is_all_armies_busy(frame_troop, troop_items):
-                self._log("INFO", "[野外采集] 出征队列已满，结束本轮采集。")
-                self._dismiss_popups_safely(2)
-                break
-
-            if not self._is_dispatch_screen_open(frame_troop, troop_items) and self._is_resource_node_popup_open(
-                frame_troop, troop_items
-            ):
-                self._log("WARN", "[野外采集] 首次点击采集未进入派兵页，尝试用青色按钮/兜底坐标重试一次...")
-                retry_cyan = self._find_cyan_action_button(
-                    frame_troop, roi_1280=(140, 320, 1080, 360), label="重试青色采集按钮"
-                )
-                if retry_cyan is not None and retry_cyan.center is not None:
-                    self._emit_frame(frame_troop, [retry_cyan])
-                    self.driver.tap(retry_cyan.center[0], retry_cyan.center[1], jitter=4)
-                else:
-                    tx, ty = self._scale_pt(frame_troop, *POS_FALLBACK_GATHER)
-                    self.driver.tap(tx, ty, jitter=4)
-                self._sleep(1.2)
+                # Post-tap verification & single retry if still sitting on the resource node popup
                 frame_troop = self._capture()
                 troop_items = self._ocr_items(frame_troop, roi_1280=(200, 60, 1040, 620))
                 if self._is_all_armies_busy(frame_troop, troop_items):
                     self._log("INFO", "[野外采集] 出征队列已满，结束本轮采集。")
                     self._dismiss_popups_safely(2)
+                    all_queues_full = True
                     break
 
-            # Only allow cyan/fallback New Troops tap if dispatch panel header is visible
-            dispatch_visible = (
-                self._find_regex_in_items(troop_items, r"Dispatch|派遣|出征|选择部队|New\s*Troops?|创建部队")
-                is not None
-            )
-            new_troop = self._find_and_tap_button(
-                ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
-                templates=("new_troops_button.png",),
-                tpl_threshold=0.70,
-                roi_1280=ROI_NEW_TROOPS,
-                timeout=3.0,
-                wait_after=1.1,
-                label="创建部队",
-                fallback_pos=None,
-            )
-            if new_troop is None and dispatch_visible:
-                nt_cyan = self._find_cyan_action_button(
-                    frame_troop, roi_1280=ROI_NEW_TROOPS, label="青色创建部队按钮"
-                )
-                if nt_cyan is not None and nt_cyan.center is not None:
-                    self._emit_frame(frame_troop, [nt_cyan])
-                    tx, ty = self.driver.tap(nt_cyan.center[0], nt_cyan.center[1], jitter=4)
-                    self._log("SUCCESS", f"[野外采集] 通过青色按钮命中并点击【创建部队】({tx}, {ty})")
-                    self._sleep(1.1)
-                    new_troop = nt_cyan
-                else:
-                    tx, ty = self._scale_pt(frame_troop, *POS_FALLBACK_NEW_TROOPS)
-                    self.driver.tap(tx, ty, jitter=4)
-                    self._log("WARN", f"[野外采集] 【创建部队】未直接识别到，已使用兜底坐标 ({tx}, {ty}) 点击")
-                    self._sleep(1.1)
-                    new_troop = MatchResult(
-                        found=True,
-                        rect=Rect(tx - 10, ty - 10, 20, 20),
-                        confidence=0.5,
-                        label="fallback:创建部队",
+                if not self._is_dispatch_screen_open(frame_troop, troop_items) and self._is_resource_node_popup_open(
+                    frame_troop, troop_items
+                ):
+                    self._log("WARN", "[野外采集] 首次点击采集未进入派兵页，尝试用青色按钮/兜底坐标重试一次...")
+                    retry_cyan = self._find_cyan_action_button(
+                        frame_troop, roi_1280=(140, 320, 1080, 360), label="重试青色采集按钮"
                     )
+                    if retry_cyan is not None and retry_cyan.center is not None:
+                        self._emit_frame(frame_troop, [retry_cyan])
+                        self.driver.tap(retry_cyan.center[0], retry_cyan.center[1], jitter=4)
+                    else:
+                        tx, ty = self._scale_pt(frame_troop, *POS_FALLBACK_GATHER)
+                        self.driver.tap(tx, ty, jitter=4)
+                    self._sleep(1.2)
+                    frame_troop = self._capture()
+                    troop_items = self._ocr_items(frame_troop, roi_1280=(200, 60, 1040, 620))
+                    if self._is_all_armies_busy(frame_troop, troop_items):
+                        self._log("INFO", "[野外采集] 出征队列已满，结束本轮采集。")
+                        self._dismiss_popups_safely(2)
+                        all_queues_full = True
+                        break
 
-            if new_troop is None:
-                if gather_hit.label.startswith("fallback:"):
-                    self._log("WARN", "[野外采集] 兜底点击采集后未打开派兵页，尝试下一轮。")
-                    self._dismiss_popups_safely(1)
-                    continue
-                self._log("INFO", "[野外采集] 未检测到【创建部队/New Troops】（可能队列已满），结束本轮采集。")
-                self._dismiss_popups_safely(2)
+                # Only allow cyan/fallback New Troops tap if dispatch panel header is visible
+                dispatch_visible = (
+                    self._find_regex_in_items(troop_items, r"Dispatch|派遣|出征|选择部队|New\s*Troops?|创建部队")
+                    is not None
+                )
+                new_troop = self._find_and_tap_button(
+                    ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
+                    templates=("new_troops_button.png",),
+                    tpl_threshold=0.70,
+                    roi_1280=ROI_NEW_TROOPS,
+                    timeout=3.0,
+                    wait_after=1.1,
+                    label="创建部队",
+                    fallback_pos=None,
+                )
+                if new_troop is None and dispatch_visible:
+                    nt_cyan = self._find_cyan_action_button(
+                        frame_troop, roi_1280=ROI_NEW_TROOPS, label="青色创建部队按钮"
+                    )
+                    if nt_cyan is not None and nt_cyan.center is not None:
+                        self._emit_frame(frame_troop, [nt_cyan])
+                        tx, ty = self.driver.tap(nt_cyan.center[0], nt_cyan.center[1], jitter=4)
+                        self._log("SUCCESS", f"[野外采集] 通过青色按钮命中并点击【创建部队】({tx}, {ty})")
+                        self._sleep(1.1)
+                        new_troop = nt_cyan
+                    else:
+                        tx, ty = self._scale_pt(frame_troop, *POS_FALLBACK_NEW_TROOPS)
+                        self.driver.tap(tx, ty, jitter=4)
+                        self._log("WARN", f"[野外采集] 【创建部队】未直接识别到，已使用兜底坐标 ({tx}, {ty}) 点击")
+                        self._sleep(1.1)
+                        new_troop = MatchResult(
+                            found=True,
+                            rect=Rect(tx - 10, ty - 10, 20, 20),
+                            confidence=0.5,
+                            label="fallback:创建部队",
+                        )
+
+                if new_troop is None:
+                    if gather_hit.label.startswith("fallback:"):
+                        self._log("WARN", "[野外采集] 兜底点击采集后未打开派兵页，尝试下一轮。")
+                        self._dismiss_popups_safely(1)
+                        break
+                    self._log("INFO", "[野外采集] 未检测到【创建部队/New Troops】（可能队列已满），结束本轮采集。")
+                    self._dismiss_popups_safely(2)
+                    all_queues_full = True
+                    break
+
+                # March-time guard: inspect March button travel time before dispatching
+                march_sec: Optional[int] = None
+                if max_m > 0:
+                    march_frame = self._capture()
+                    march_items = self._ocr_items(march_frame, roi_1280=ROI_MARCH_BTN, min_conf=0.38)
+                    march_sec = self._parse_march_time_seconds(march_items)
+                    if march_sec is not None and march_sec > int(round(max_m * 60)):
+                        mm, ss = divmod(march_sec, 60)
+                        self._log(
+                            "WARN",
+                            f"[野外采集] 目标【{res_name}】单程行军 {mm:02d}:{ss:02d} 超过上限 {max_m:g} 分钟，取消出征并调整等级重搜 ({dist_retry + 1}/3)...",
+                        )
+                        self._dismiss_popups_safely(3)
+                        if active_lv is not None:
+                            squad_target_level = (active_lv - 1) if active_lv > 1 else 5
+                        elif squad_target_level <= 0:
+                            squad_target_level = 5
+                        elif squad_target_level > 1:
+                            squad_target_level -= 1
+                        else:
+                            squad_target_level = 5
+                        continue
+
+                # Tap "March / 行军 / 出征" (template + relaxed OCR + fallback (960, 620))
+                march = self._find_and_tap_button(
+                    ocr_pattern=r"(?:行军|出征|出发|\bMarch\b)",
+                    templates=("troops_match_button.png",),
+                    tpl_threshold=0.72,
+                    roi_1280=ROI_MARCH_BTN,
+                    timeout=3.0,
+                    wait_after=1.2,
+                    label="行军",
+                    fallback_pos=POS_FALLBACK_MARCH,
+                )
+                if march is not None:
+                    dispatched += 1
+                    extra_parts: list[str] = []
+                    if active_lv is not None:
+                        extra_parts.append(f"Lv.{active_lv}")
+                    if march_sec is not None:
+                        mm, ss = divmod(march_sec, 60)
+                        extra_parts.append(f"行军 {mm:02d}:{ss:02d}")
+                    extra = f"（{' · '.join(extra_parts)}）" if extra_parts else ""
+                    self._log("SUCCESS", f"[野外采集] 成功派出第 {dispatched} 队采集【{res_name}】{extra}！")
                 break
-
-            # Tap "March / 行军 / 出征" (template + relaxed OCR + fallback (960, 620))
-            march = self._find_and_tap_button(
-                ocr_pattern=r"(?:行军|出征|出发|\bMarch\b)",
-                templates=("troops_match_button.png",),
-                tpl_threshold=0.72,
-                roi_1280=ROI_MARCH_BTN,
-                timeout=3.0,
-                wait_after=1.2,
-                label="行军",
-                fallback_pos=POS_FALLBACK_MARCH,
-            )
-            if march is not None:
-                dispatched += 1
-                self._log("SUCCESS", f"[野外采集] 成功派出第 {dispatched} 队采集【{res_name}】！")
 
         self._gather_cycle_idx = (self._gather_cycle_idx + 1) % len(cycle_order)
         return dispatched

@@ -178,6 +178,36 @@ class SimpleModePanel(QWidget):
         g_opts.addWidget(self._gather_res_cb, 1)
         g_opts.addWidget(self._gather_rounds_spin)
         g_lay.addLayout(g_opts)
+
+        g_opts2 = QHBoxLayout()
+        g_opts2.setSpacing(6)
+        self._gather_level_cb = QComboBox()
+        self._gather_level_cb.addItem("矿级：最高级优先(自动降)", 0)
+        for lv in (7, 6, 5, 4, 3, 2, 1):
+            self._gather_level_cb.addItem(f"矿级：{lv} 级起 (搜不到自动降)", lv)
+        self._gather_level_cb.setToolTip(
+            "搜索前自动点击「+ / -」调整矿点等级，避免卡在 1 级去跑超远矿点"
+        )
+        self._gather_level_cb.currentIndexChanged.connect(lambda _i: self._save_user_config())
+
+        self._gather_max_march_spin = QSpinBox()
+        self._gather_max_march_spin.setRange(0, 15)
+        self._gather_max_march_spin.setValue(3)
+        self._gather_max_march_spin.setSpecialValueText("不限远近")
+        self._gather_max_march_spin.setPrefix("≤")
+        self._gather_max_march_spin.setSuffix("分")
+        self._gather_max_march_spin.setFixedWidth(72)
+        self._gather_max_march_spin.setToolTip("单程行军超过该分钟数将放弃出征并换等级重搜（0 表示不限制）")
+        self._gather_max_march_spin.valueChanged.connect(lambda _v: self._save_user_config())
+
+        g_opts2.addWidget(self._gather_level_cb, 1)
+        g_opts2.addWidget(self._gather_max_march_spin)
+        g_lay.addLayout(g_opts2)
+
+        g_desc = QLabel("搜索前自动调高矿级，每队先回主城居中；行军超时自动放弃重搜。")
+        g_desc.setWordWrap(True)
+        g_desc.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
+        g_lay.addWidget(g_desc)
         vbox.addWidget(g_box)
 
         # 2. Attack Barbarians
@@ -421,6 +451,8 @@ class SimpleModePanel(QWidget):
             enable_gather=self._cb_gather.isChecked(),
             gather_resource=str(self._gather_res_cb.currentData() or "cycle"),
             gather_rounds=int(self._gather_rounds_spin.value()),
+            gather_level=int(self._gather_level_cb.currentData() or 0),
+            gather_max_march_minutes=float(self._gather_max_march_spin.value()),
             enable_barbarians=self._cb_barb.isChecked(),
             barbarian_rounds=int(self._barb_rounds_spin.value()),
             enable_upgrade=self._cb_upgrade.isChecked(),
@@ -552,6 +584,18 @@ class SimpleModePanel(QWidget):
                     self._tech_priority_cb.blockSignals(True)
                     self._tech_priority_cb.setCurrentIndex(idx)
                     self._tech_priority_cb.blockSignals(False)
+            g_lv = data.get("gather_level")
+            if isinstance(g_lv, int):
+                idx = self._gather_level_cb.findData(g_lv)
+                if idx >= 0:
+                    self._gather_level_cb.blockSignals(True)
+                    self._gather_level_cb.setCurrentIndex(idx)
+                    self._gather_level_cb.blockSignals(False)
+            g_max_m = data.get("gather_max_march_minutes")
+            if isinstance(g_max_m, (int, float)) and 0 <= int(g_max_m) <= 15:
+                self._gather_max_march_spin.blockSignals(True)
+                self._gather_max_march_spin.setValue(int(g_max_m))
+                self._gather_max_march_spin.blockSignals(False)
         except Exception:
             pass
 
@@ -567,6 +611,8 @@ class SimpleModePanel(QWidget):
                 if self._tech_academy_pos is not None
                 else None,
                 "tech_priority": str(self._tech_priority_cb.currentData() or "economy"),
+                "gather_level": int(self._gather_level_cb.currentData() or 0),
+                "gather_max_march_minutes": int(self._gather_max_march_spin.value()),
             }
             self._user_cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
