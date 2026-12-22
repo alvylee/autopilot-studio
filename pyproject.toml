@@ -1,6 +1,6 @@
 [project]
 name = "autopilot-studio"
-version = "1.0.0"
+version = "0.5.0"
 description = "PC & Android Emulator Hybrid Automation Studio"
 requires-python = ">=3.10"
 

@@ -1806,3 +1806,97 @@ def test_end_of_cycle_recheck_runs_and_stops_when_idle() -> None:
     # First pass + 1 recheck pass (stops immediately after recheck finds no new work)
     assert bot.task_upgrade_building.call_count == 2
     assert bot.task_train_troops.call_count == 2
+
+
+def test_parse_builder_status_from_ocr() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+
+    busy_items = [
+        MatchResult(found=True, rect=Rect(400, 260, 180, 40), confidence=0.95, text="建造中"),
+        MatchResult(found=True, rect=Rect(600, 260, 180, 40), confidence=0.95, text="03:09:25"),
+    ]
+    assert bot._parse_builder_status_from_ocr(busy_items) is False
+
+    idle_items = [
+        MatchResult(found=True, rect=Rect(400, 260, 180, 40), confidence=0.95, text="03:09:25"),
+        MatchResult(found=True, rect=Rect(400, 340, 180, 40), confidence=0.95, text="空闲"),
+    ]
+    assert bot._parse_builder_status_from_ocr(idle_items) is True
+
+    unknown_items = [
+        MatchResult(found=True, rect=Rect(400, 260, 180, 40), confidence=0.95, text="市政厅"),
+    ]
+    assert bot._parse_builder_status_from_ocr(unknown_items) is None
+
+
+def test_upgrade_building_skips_when_builders_all_busy() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig(check_builder_hut_before_upgrade=True))
+    bot._check_builder_hut_has_idle = MagicMock(return_value=False)
+
+    assert bot.task_upgrade_building() is False
+    assert bot.last_upgraded_count == 0
+
+
+def test_deselect_building_taps_empty_grass_when_ring_open_in_home() -> None:
+    from unittest.mock import MagicMock
+    from autopilot.rok.bot import POS_CITY_DESELECT_SPOTS
+
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot.detect_gui_state = MagicMock(return_value=("HOME", None))
+    # First check: ring is visible; after tapping empty grass: ring is gone
+    bot._has_open_building_ring = MagicMock(side_effect=[True, False])
+    bot._tap_ref = MagicMock()
+
+    assert bot._deselect_building() is True
+    bot._tap_ref.assert_called_once()
+    assert bot._tap_ref.call_args.args[:2] == POS_CITY_DESELECT_SPOTS[0]
+
+
+def test_find_visible_map_resource_nodes_ignores_dark_barbarian_badges() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.full((720, 1280, 3), (45, 130, 80), dtype=np.uint8)  # map grass BGR
+    # White resource badge (close to center)
+    frame[380:394, 628:653] = (230, 230, 230)
+    # White resource badge (farther from center)
+    frame[220:234, 300:325] = (230, 230, 230)
+    # Dark barbarian badge (must be IGNORED!)
+    frame[380:394, 500:525] = (30, 30, 30)
+
+    nodes = bot._find_visible_map_resource_nodes(frame)
+    assert len(nodes) == 2
+    # Closest node to center (640, 360) must be first
+    assert abs(nodes[0][0] - 640) <= 20
+
+
+def test_gather_nearby_skips_cannot_gather_prompt_and_continues() -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    driver.is_connected = True
+    driver.zoom.return_value = False
+    bot = RoKTaskBot(driver, RoKConfig(gather_mode="nearby", gather_rounds=1, gather_nearby_max_pans=0))
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_world_map = MagicMock()
+    bot._capture = MagicMock(return_value=frame)
+    bot._check_march_queue_status = MagicMock(return_value=(False, None))
+    bot._find_visible_map_resource_nodes = MagicMock(return_value=[(640, 350), (435, 459)])
+    # First node triggers "cannot gather", second node succeeds
+    bot._is_cannot_gather_prompt = MagicMock(side_effect=[True, False])
+    bot._is_resource_node_popup_open = MagicMock(return_value=True)
+    bot._locate_and_tap_gather = MagicMock(return_value=MatchResult(found=True, rect=Rect(900, 480, 80, 40), confidence=0.9))
+    bot._ocr_items = MagicMock(return_value=[])
+    bot._is_all_armies_busy = MagicMock(return_value=False)
+    bot._find_and_tap_button = MagicMock(return_value=MatchResult(found=True, rect=Rect(900, 600, 80, 40), confidence=0.9))
+
+    assert bot.task_gather_nearby() == 1

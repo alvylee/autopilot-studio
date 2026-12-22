@@ -33,6 +33,7 @@ class SimpleModePanel(QWidget):
     request_connect_demo = Signal()
     request_pick_upgrade_building = Signal()
     request_pick_academy = Signal()
+    clear_recorded_buildings_requested = Signal()
     request_start_stop_rok = Signal(object)  # RoKConfig (or None when stopping)
     request_pause = Signal()
 
@@ -160,6 +161,20 @@ class SimpleModePanel(QWidget):
         self._cb_profile_sync.stateChanged.connect(lambda _s: self._save_user_config())
         vbox.addWidget(self._cb_profile_sync)
 
+        prof_row = QHBoxLayout()
+        prof_row.setSpacing(6)
+        self._btn_clear_buildings = QPushButton("清除已记录建筑坐标")
+        self._btn_clear_buildings.setToolTip("清空执政官档案中记录的全部建筑位置，下次运行将重新自动定位")
+        self._btn_clear_buildings.setStyleSheet(
+            "QPushButton { background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; "
+            "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #FEE2E2; }"
+        )
+        self._btn_clear_buildings.clicked.connect(self._on_clear_recorded_buildings_clicked)
+        prof_row.addWidget(self._btn_clear_buildings)
+        prof_row.addStretch(1)
+        vbox.addLayout(prof_row)
+
         self._cb_city_collect = QCheckBox("城内采集（启动执行一次，之后每 30 分钟一次）")
         self._cb_city_collect.setChecked(True)
         self._cb_city_collect.setStyleSheet("font-weight: 700; color: #0F172A;")
@@ -172,6 +187,12 @@ class SimpleModePanel(QWidget):
         self._cb_gather.setChecked(True)
         self._cb_gather.setStyleSheet("font-weight: 700; color: #0F172A;")
         g_lay.addWidget(self._cb_gather)
+
+        self._gather_mode_cb = QComboBox()
+        self._gather_mode_cb.addItem("模式：按资源种类搜索", "by_type")
+        self._gather_mode_cb.addItem("模式：就近采集（自动识别附近矿点）", "nearby")
+        self._gather_mode_cb.currentIndexChanged.connect(self._on_gather_mode_changed)
+        g_lay.addWidget(self._gather_mode_cb)
 
         g_opts = QHBoxLayout()
         self._gather_res_cb = QComboBox()
@@ -495,6 +516,7 @@ class SimpleModePanel(QWidget):
         return RoKConfig(
             enable_tutorial=self._cb_tutorial.isChecked(),
             enable_gather=self._cb_gather.isChecked(),
+            gather_mode=str(self._gather_mode_cb.currentData() or "by_type"),
             gather_resource=str(self._gather_res_cb.currentData() or "cycle"),
             gather_rounds=int(self._gather_rounds_spin.value()),
             gather_level=int(self._gather_level_cb.currentData() or 0),
@@ -606,6 +628,34 @@ class SimpleModePanel(QWidget):
         self._refresh_building_pos_label()
         self._save_user_config()
 
+    def _on_gather_mode_changed(self) -> None:
+        is_by_type = (self._gather_mode_cb.currentData() or "by_type") == "by_type"
+        self._gather_res_cb.setEnabled(is_by_type)
+        self._gather_level_cb.setEnabled(is_by_type)
+        self._save_user_config()
+
+    def _on_clear_recorded_buildings_clicked(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        from autopilot.rok.profile import ProfileStore
+
+        reply = QMessageBox.question(
+            self,
+            "确认清除建筑坐标",
+            "确定要清除所有已记录的建筑坐标吗？\n（执政官 ID/名字会保留，下次启动挂机时将重新定位。）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        store = ProfileStore("workflows/rok_profiles.json")
+        store.clear_buildings(key=None)
+        self.clear_upgrade_building_positions()
+        self.set_tech_academy_pos(None, persist=True)
+        self.clear_recorded_buildings_requested.emit()
+        self.set_live_hint("已清除全部已记录建筑坐标，下次运行将重新扫描。")
+
     def _load_user_config(self) -> None:
         if not self._user_cfg_path.is_file():
             return
@@ -674,6 +724,16 @@ class SimpleModePanel(QWidget):
                 self._cb_city_collect.blockSignals(True)
                 self._cb_city_collect.setChecked(data["enable_city_collect"])
                 self._cb_city_collect.blockSignals(False)
+            g_mode = data.get("gather_mode")
+            if isinstance(g_mode, str):
+                idx = self._gather_mode_cb.findData(g_mode)
+                if idx >= 0:
+                    self._gather_mode_cb.blockSignals(True)
+                    self._gather_mode_cb.setCurrentIndex(idx)
+                    self._gather_mode_cb.blockSignals(False)
+                    is_by_type = g_mode == "by_type"
+                    self._gather_res_cb.setEnabled(is_by_type)
+                    self._gather_level_cb.setEnabled(is_by_type)
         except Exception:
             pass
 
@@ -692,6 +752,7 @@ class SimpleModePanel(QWidget):
                 "tech_priority": str(self._tech_priority_cb.currentData() or "economy"),
                 "enable_train": bool(self._cb_train.isChecked()),
                 "train_camps": [k for k, cb in self._train_camp_cbs.items() if cb.isChecked()],
+                "gather_mode": str(self._gather_mode_cb.currentData() or "by_type"),
                 "gather_level": int(self._gather_level_cb.currentData() or 0),
                 "gather_max_march_minutes": int(self._gather_max_march_spin.value()),
                 "enable_profile_sync": bool(self._cb_profile_sync.isChecked()),

@@ -168,3 +168,24 @@ def test_building_anchor_dedupes_across_views_and_compensates_drift(tmp_path: Pa
     anchor = {"view": "south", "x": 640, "y": 340, "dx": 0.0, "dy": -240.0, "zoom": 0}
     bot._tap_building_anchor(anchor)
     assert bot._tap_ref.call_args.args[:2] == (640, 320)
+
+
+def test_clear_buildings_preserves_identity_and_resets_caches(tmp_path: Path) -> None:
+    store = ProfileStore(tmp_path / "profiles.json")
+    prof, _ = store.get_or_create("240354443", "执政官240354443", "[Y625]Test")
+    prof.record_building("农场", (520, 400))
+    prof.record_building("兵营", (400, 320))
+    prof.tech_academy_pos = [420, 240]
+    prof.upgrade_building_positions = [[500, 300]]
+    store.save_profile(prof)
+
+    cleared = store.clear_buildings(key=None)
+    assert cleared == 1
+
+    reloaded, is_new = store.get_or_create("240354443", "", "")
+    assert is_new is False
+    assert reloaded.governor_id == "240354443"
+    assert reloaded.name == "执政官240354443"
+    assert reloaded.has_buildings() is False
+    assert reloaded.tech_academy_pos is None
+    assert reloaded.upgrade_building_positions == []

@@ -244,6 +244,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.request_connect_demo.connect(self._quick_connect_demo)
         self._simple_panel.request_pick_upgrade_building.connect(self._start_pick_upgrade_building)
         self._simple_panel.request_pick_academy.connect(self._start_pick_academy)
+        self._simple_panel.clear_recorded_buildings_requested.connect(self._on_clear_recorded_buildings)
         self._simple_panel.request_module_toggle.connect(self._toggle_scene_category)
         self._simple_panel.request_world_target_changed.connect(self._apply_world_target)
         self._simple_panel.request_guided_crop.connect(self._start_guided_crop)
@@ -1855,6 +1856,11 @@ class MainWindow(QMainWindow):
     def _on_rok_task_changed(self, title: str) -> None:
         self._status_lbl.setText(f"执行中: {title}")
         self._simple_panel.set_live_hint(f"当前任务：{title}", color="#047857")
+
+    def _on_clear_recorded_buildings(self) -> None:
+        bot = getattr(getattr(self, "_worker", None), "bot", None)
+        if bot is not None and hasattr(bot, "clear_recorded_buildings"):
+            bot.clear_recorded_buildings(current_only=False)
 
     def _on_scene_alert_triggered(self, rule_name: str, message: str) -> None:
         QApplication.beep()

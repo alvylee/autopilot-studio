@@ -74,6 +74,10 @@ CITY_CAMERA_SWIPES: dict[str, Optional[tuple[int, int, int, int, int]]] = {
     "east": (740, 360, 420, 360, 450),    # Expose right side (Stable, Siege Workshop)
 }
 CITY_SCAN_VIEWS: tuple[str, ...] = ("center", "south", "north", "east")
+POS_CITY_DESELECT_SPOTS: tuple[tuple[int, int], ...] = (
+    (1120, 560),  # 右下城墙外草地（避开底栏和右侧队列栏）
+    (210, 170),   # 左上城墙外草地（避开头像和任务栏）
+)
 # Proven button fallback positions (used only after confirming the expected panel is open)
 POS_FALLBACK_GATHER = (950, 500)
 POS_FALLBACK_NEW_TROOPS = (1010, 145)
@@ -133,6 +137,10 @@ class RoKConfig:
 
     enable_city_collect: bool = True
     city_collect_interval_minutes: float = 30.0
+
+    gather_mode: str = "by_type"  # "by_type" (existing search) | "nearby" (zoom/pan & tap closest visible node)
+    gather_nearby_max_pans: int = 4  # Max world-map pan steps when searching nearby nodes
+    check_builder_hut_before_upgrade: bool = True
 
     enable_end_of_cycle_recheck: bool = True
     end_of_cycle_recheck_max_passes: int = 1
@@ -681,6 +689,34 @@ class RoKTaskBot:
                 self._tap_ref(*POS_MODAL_CLOSE_X, wait_after=0.6)
                 continue
             break
+
+    def _has_open_building_ring(self, frame: np.ndarray) -> bool:
+        """True if a building's bottom hexagon ring (Info/Upgrade/Collect/Train) is currently visible."""
+        return len(self._find_pale_blue_hexes(frame)) > 0
+
+    def _deselect_building(self, max_attempts: int = 2) -> bool:
+        """Cleanly close any open building selection ring (or popup) so next tap never hits old hex buttons.
+
+        NOTE: _dismiss_popups_safely() treats an open ring as HOME and does nothing — this method
+        explicitly taps empty grass outside the playfield until no pale-blue hexagons remain.
+        Returns True when the screen is confirmed clean.
+        """
+        for idx in range(max(1, max_attempts)):
+            frame = self._capture()
+            state, _hit = self.detect_gui_state(frame)
+            if state != "HOME":
+                self._dismiss_popups_safely(2)
+                frame = self._capture()
+            if not self._has_open_building_ring(frame):
+                return True
+            sx, sy = POS_CITY_DESELECT_SPOTS[idx % len(POS_CITY_DESELECT_SPOTS)]
+            self._tap_ref(sx, sy, wait_after=0.35, jitter=8)
+            after = self._capture()
+            if not self._has_open_building_ring(after):
+                return True
+        # Final check: clear any popup that might have opened accidentally
+        self._dismiss_popups_safely(1)
+        return not self._has_open_building_ring(self._capture())
 
     def _is_search_panel_open(self, frame: np.ndarray) -> bool:
         if self._match_templates(
@@ -1596,8 +1632,195 @@ class RoKTaskBot:
             )
         return None
 
+    _WORLD_MAP_NEARBY_PANS: tuple[tuple[int, int, int, int, int], ...] = (
+        (760, 360, 400, 360, 420),  # pan east
+        (640, 480, 640, 200, 420),  # pan south
+        (400, 360, 760, 360, 420),  # pan west
+        (640, 200, 640, 480, 420),  # pan north
+    )
+    _CANNOT_GATHER_RE = re.compile(
+        r"无法采集|不能采集|尚未解锁|研究.*才能|等级不足|市政厅等级|需要.*科技|"
+        r"cannot\s*gather|research.*first|requires?\s*(?:academy|level)",
+        re.I,
+    )
+
+    def _find_visible_map_resource_nodes(
+        self, frame: np.ndarray, roi_1280: tuple[int, int, int, int] = (120, 120, 1040, 490)
+    ) -> list[tuple[int, int]]:
+        """Detect visible resource nodes on the World Map via their light/white level badges.
+
+        Barbarians use dark black level badges and are naturally ignored.
+        Returns clickable node-body coordinates sorted closest-to-screen-center first.
+        """
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return []
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        roi = self._scale_roi(frame, roi_1280)
+        rx, ry, rw, rh = roi.x, roi.y, roi.w, roi.h
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        if crop.size == 0:
+            return []
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (0, 0, 155), (180, 55, 255))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((2, 2), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        nodes: list[tuple[int, int]] = []
+        for c in contours:
+            x, y, bw, bh = cv2.boundingRect(c)
+            area = cv2.contourArea(c)
+            if not (16 * sx <= bw <= 38 * sx and 10 * sy <= bh <= 22 * sy):
+                continue
+            aspect = bw / float(max(1, bh))
+            if not (1.25 <= aspect <= 2.7):
+                continue
+            if area < 95 * sx * sy:
+                continue
+            cx = rx + x + bw // 2
+            cy = ry + y + bh // 2
+            # Tap center is directly above the white level badge on the resource body
+            tx = int(cx)
+            ty = int(max(ry + 10, cy - 35 * sy))
+            if self._blocked_overlap(frame, (tx, ty, 36, 36)) > 0.45:
+                continue
+            if not any(abs(nx - tx) < 48 * sx and abs(ny - ty) < 48 * sy for nx, ny in nodes):
+                nodes.append((tx, ty))
+
+        # Sort closest to screen center (player's city) first
+        mid_x, mid_y = w * 0.5, h * 0.5
+        nodes.sort(key=lambda pt: (pt[0] - mid_x) ** 2 + (pt[1] - mid_y) ** 2)
+        return nodes
+
+    def _is_cannot_gather_prompt(self, frame: np.ndarray) -> bool:
+        items = self._ocr_items(frame, roi_1280=(200, 140, 880, 440), min_conf=0.35)
+        self._check_safety_guards(frame, items)
+        return self._find_regex_in_items(items, self._CANNOT_GATHER_RE.pattern) is not None
+
+    def task_gather_nearby(self) -> int:
+        """Nearby Gather mode: zoom out / pan around city on World Map, tap closest visible nodes until queues full."""
+        self._set_task("就近野外采集")
+        self._log("INFO", ">>> 开始任务：就近野外采集（自动缩放/拖动识别附近矿点）")
+        self._dismiss_popups_safely(2)
+        self._ensure_world_map()
+
+        # Optional zoom out (mouse wheel on PC/MuMu window; gracefully skipped on pure ADB)
+        if self.driver.zoom("out", steps=2):
+            self._sleep(0.5)
+            self._log("INFO", "[就近采集] 已拉远大地图视野以便查看更多附近矿点。")
+
+        dispatched = 0
+        max_rounds = max(1, int(self.config.gather_rounds))
+        max_pans = max(0, int(self.config.gather_nearby_max_pans))
+
+        for pan_idx in range(max_pans + 1):
+            if dispatched >= max_rounds:
+                break
+            self._check_control()
+
+            # Check march queue bar before searching/tapping
+            frame = self._capture()
+            is_full, _q_info = self._check_march_queue_status(frame, "[就近采集]")
+            if is_full:
+                self._log("INFO", "[就近采集] 出征队列已满，结束本轮采集。")
+                break
+
+            if pan_idx > 0:
+                x1, y1, x2, y2, dur = self._WORLD_MAP_NEARBY_PANS[(pan_idx - 1) % len(self._WORLD_MAP_NEARBY_PANS)]
+                p1 = self._scale_pt(frame, x1, y1)
+                p2 = self._scale_pt(frame, x2, y2)
+                self.driver.swipe(p1[0], p1[1], p2[0], p2[1], duration_ms=dur)
+                self._sleep(0.65)
+                frame = self._capture()
+
+            nodes = self._find_visible_map_resource_nodes(frame)
+            if not nodes:
+                self._log("INFO", f"[就近采集] 第 {pan_idx + 1} 屏未发现明显矿点，继续拖动查看。")
+                continue
+
+            tried_pts: list[tuple[int, int]] = []
+            for tx, ty in nodes:
+                if dispatched >= max_rounds:
+                    break
+                if any(abs(px - tx) < 40 and abs(py - ty) < 40 for px, py in tried_pts):
+                    continue
+                tried_pts.append((tx, ty))
+                self._check_control()
+
+                is_full_now, _q_now = self._check_march_queue_status(self._capture(), "[就近采集]")
+                if is_full_now:
+                    self._log("INFO", "[就近采集] 出征队列已满，结束本轮采集。")
+                    return dispatched
+
+                self.driver.tap(tx, ty, jitter=5)
+                self._sleep(0.75)
+                pop_frame = self._capture()
+
+                # Handle low-level restriction prompt (e.g. cannot gather Stone/Gold/Gem yet)
+                if self._is_cannot_gather_prompt(pop_frame):
+                    self._log("INFO", f"[就近采集] 矿点 ({tx}, {ty}) 提示无法采集（可能等级/科技不足），跳过并尝试其他矿点。")
+                    self._dismiss_popups_safely(2)
+                    continue
+
+                pop_items = self._ocr_items(pop_frame, roi_1280=(120, 100, 1100, 580))
+                if not self._is_resource_node_popup_open(pop_frame, pop_items):
+                    self._dismiss_popups_safely(1)
+                    continue
+
+                # Tap Gather -> New Troops -> March
+                gather_hit = self._locate_and_tap_gather(pop_frame, pop_items, True)
+                if gather_hit is None:
+                    self._dismiss_popups_safely(1)
+                    continue
+                self._sleep(0.8)
+
+                troop_frame = self._capture()
+                troop_items = self._ocr_items(troop_frame, roi_1280=(200, 60, 1040, 620))
+                if self._is_all_armies_busy(troop_frame, troop_items):
+                    self._log("INFO", "[就近采集] 出征队列已满，结束本轮采集。")
+                    self._dismiss_popups_safely(2)
+                    return dispatched
+
+                new_troop = self._find_and_tap_button(
+                    ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
+                    templates=("new_troops_button.png",),
+                    tpl_threshold=0.70,
+                    roi_1280=ROI_NEW_TROOPS,
+                    timeout=2.5,
+                    wait_after=1.0,
+                    label="创建部队",
+                    fallback_pos=POS_FALLBACK_NEW_TROOPS,
+                )
+                if new_troop is None:
+                    self._dismiss_popups_safely(2)
+                    continue
+
+                march = self._find_and_tap_button(
+                    ocr_pattern=r"(?:行军|出征|出发|\bMarch\b)",
+                    templates=("troops_match_button.png",),
+                    tpl_threshold=0.72,
+                    roi_1280=ROI_MARCH_BTN,
+                    timeout=2.5,
+                    wait_after=1.1,
+                    label="行军",
+                    fallback_pos=POS_FALLBACK_MARCH,
+                )
+                if march is not None:
+                    dispatched += 1
+                    self._log("SUCCESS", f"[就近采集] 已派出第 {dispatched} 队采集附近矿点 ({tx}, {ty})。")
+                else:
+                    self._dismiss_popups_safely(2)
+
+        self._log("INFO", f"[就近采集] 本轮结束，共派出 {dispatched} 队。")
+        return dispatched
+
     def task_gather_resource(self) -> int:
         """Search and dispatch gathering troops with target-level control, Home City recentering, and march-time guard."""
+        if self.config.gather_mode == "nearby":
+            return self.task_gather_nearby()
         self._set_task("自动野外采集")
         lv_label = "最高级优先" if self.config.gather_level <= 0 else f"Lv.{self.config.gather_level}起"
         max_m = float(self.config.gather_max_march_minutes)
@@ -2301,10 +2524,106 @@ class RoKTaskBot:
 
         return None
 
+    _BUILDER_HUT_NAMES: tuple[str, ...] = ("工人小屋", "建筑工人小屋", "Builder's Hut")
+
+    def _get_builder_hut_anchor(self) -> Optional[dict]:
+        """Locate saved Builder's Hut coordinate/anchor from the current Governor profile."""
+        prof = getattr(self, "current_profile", None)
+        if prof is None:
+            return None
+        for name in self._BUILDER_HUT_NAMES:
+            if hasattr(prof, "first_anchor"):
+                anc = prof.first_anchor(name)
+                if anc is not None:
+                    return anc
+            pt = prof.first_pos(name)
+            if pt is not None:
+                return {"view": "center", "x": pt[0], "y": pt[1], "dx": 0.0, "dy": 0.0, "zoom": 0}
+        return None
+
+    def _parse_builder_status_from_ocr(self, items: list[MatchResult]) -> Optional[bool]:
+        """Parse Builder's Hut panel OCR items.
+
+        Returns:
+          - True:  at least one builder is confirmed IDLE
+          - False: all visible builder slots appear BUSY (countdown/building, no idle)
+          - None:  unclear / unrecognized panel
+        """
+        texts = [self._normalize_ocr_text(it.text) for it in items if it.text]
+        if not texts:
+            return None
+        joined = " ".join(texts)
+
+        # Explicitly idle keyword -> definitely has a free builder
+        if re.search(r"空闲|空閒|\bIdle\b|可升级|可建造|去建造", joined, re.I):
+            return True
+
+        # Only timer/building text with no idle keyword -> all builders busy
+        has_timer = re.search(r"\d{1,2}\s*[:：]\s*\d{2}\s*[:：]\s*\d{2}", joined) is not None
+        has_busy_word = re.search(r"建造中|升级中|建设中|\bBuilding\b|\bUpgrading\b", joined, re.I) is not None
+        if has_timer or has_busy_word:
+            return False
+
+        return None
+
+    def _check_builder_hut_has_idle(self) -> bool:
+        """Tap Builder's Hut to confirm builder availability before running upgrades.
+
+        Conservative default: returns True (allow upgrade task to proceed) if hut position
+        is unknown or OCR is inconclusive.
+        """
+        anchor = self._get_builder_hut_anchor()
+        if anchor is None:
+            self._log("INFO", "[建筑升级] 当前执政官档案未记录【工人小屋】坐标，跳过前置空闲检查并继续。")
+            return True
+
+        self._ensure_home_city()
+        self._deselect_building()
+
+        if hasattr(self, "_tap_building_anchor"):
+            self._tap_building_anchor(anchor, wait_after=0.7)
+        else:
+            self._tap_ref(int(anchor["x"]), int(anchor["y"]), wait_after=0.7)
+
+        frame = self._capture()
+        items = self._ocr_items(frame, roi_1280=(150, 90, 980, 560), min_conf=0.3)
+        self._check_safety_guards(frame, items)
+
+        # If selecting the hut opened a bottom ring instead of a modal, tap Info / leftmost pale-blue hex
+        status = self._parse_builder_status_from_ocr(items)
+        if status is None and self._has_open_building_ring(frame):
+            hexes = sorted(self._find_pale_blue_hexes(frame), key=lambda b: b[0])
+            if hexes:
+                cx, cy, _bw, _bh = hexes[0]
+                self.driver.tap(cx, cy, jitter=4)
+                self._sleep(0.65)
+                frame = self._capture()
+                items = self._ocr_items(frame, roi_1280=(150, 90, 980, 560), min_conf=0.3)
+                status = self._parse_builder_status_from_ocr(items)
+
+        # Always close modal / deselect ring cleanly (never Android BACK)
+        self._deselect_building()
+        self._dismiss_popups_safely(2)
+
+        if status is False:
+            self._log("INFO", "[建筑升级] 工人小屋显示所有工人均在建造中，跳过本轮建筑升级。")
+            return False
+        if status is True:
+            self._log("INFO", "[建筑升级] 工人小屋确认存在空闲工人，继续执行建筑升级。")
+            return True
+
+        self._log("WARN", "[建筑升级] 未能明确解析工人小屋状态，保守继续执行原升级逻辑。")
+        return True
+
     def task_upgrade_building(self) -> bool:
         """Multi-building prerequisite-aware upgrade (City Hall + other buildings) using green-hex detection."""
         self._set_task("自动建筑升级")
         self._log("INFO", ">>> 开始任务：自动建筑升级（主城 + 其他建筑并行升级 + 绿色六边形按钮 + 深层前置跳转）")
+
+        if self.config.check_builder_hut_before_upgrade:
+            if not self._check_builder_hut_has_idle():
+                self.last_upgraded_count = 0
+                return False
 
         self._ring_anchor = None
         self.last_upgraded_count = 0
@@ -3764,8 +4083,11 @@ class RoKTaskBot:
         """Collect one building of each resource type without repeatedly tapping non-resource buildings."""
         self._set_task("城内采集")
         self._log("INFO", ">>> 开始任务：城内采集（每种资源建筑仅点击一次）")
+        # 进入前先确保主城无残留弹窗、无残留选中环
+        self._dismiss_popups_safely(2)
         self._ensure_home_city()
         self._recenter_home_city()
+        self._deselect_building()
 
         collected_keys: set[str] = set()
         known_pos = self._load_profile_resource_positions()
@@ -3773,12 +4095,16 @@ class RoKTaskBot:
         # Default target types: only require gold when a Goldmine is already known/recorded
         target_keys = ("food", "wood", "stone", "gold") if "gold" in known_pos else ("food", "wood", "stone")
 
-        # 1) Direct path: tap ONLY pinned/cached resource building coordinates (zero non-resource taps)
+        # 1) Direct path: tap ONLY pinned/cached resource building coordinates
         for key, pt in list(known_pos.items()):
             if key in collected_keys:
                 continue
             self._check_control()
-            self._tap_ref(pt[0], pt[1], wait_after=0.55)
+            # 强制检查：点前必须无选中环，绝不点到上一个建筑弹出的按钮
+            if not self._deselect_building():
+                self._log("WARN", "[城内采集] 未能清除上一个建筑选中环，跳过本次缓存点击以防误触。")
+                continue
+            self._tap_ref(pt[0], pt[1], wait_after=0.65)
             frame = self._capture()
             det_key, title = self._identify_city_resource(frame)
             if det_key == key and title is not None:
@@ -3787,9 +4113,10 @@ class RoKTaskBot:
             else:
                 self._log("WARN", f"[城内采集] 缓存坐标 {pt} 未识别为【{self._CITY_RES_PATTERNS[key][1]}】，已忽略。")
                 self._city_resource_pos.pop(key, None)
-                self._dismiss_popups_safely(1)
+            # 无论成功或失败，点完必须彻底清环/关弹窗！
+            self._deselect_building()
 
-        # 2) One-time discovery scan ONLY if we haven't scanned once yet and some target types are still missing
+        # 2) One-time discovery scan (only if never scanned before and targets still missing)
         missing_keys = [k for k in target_keys if k not in collected_keys]
         if missing_keys and not self._city_collect_scanned_once:
             self._log("INFO", f"[城内采集] 首次定位缺失资源建筑：{missing_keys}（定位完成后不再盲扫）")
@@ -3797,9 +4124,12 @@ class RoKTaskBot:
                 if all(k in collected_keys for k in target_keys):
                     break
                 self._check_control()
+                # 点前必须确保无选中环、无弹窗
+                if not self._deselect_building():
+                    continue
                 if self._blocked_overlap(self._capture(), (x, y, 40, 40)) > 0.5:
                     continue
-                self._tap_ref(x, y, wait_after=0.5)
+                self._tap_ref(x, y, wait_after=0.6)
                 frame = self._capture()
                 det_key, title = self._identify_city_resource(frame)
                 if det_key is not None and title is not None:
@@ -3810,10 +4140,8 @@ class RoKTaskBot:
                     if det_key not in collected_keys:
                         if self._collect_selected_resource(det_key, title, frame):
                             collected_keys.add(det_key)
-                            continue
-                    self._tap_ref(640, 600, wait_after=0.2)
-                else:
-                    self._dismiss_popups_safely(1)
+                # 扫完当前点立刻清环（即使点中了非资源建筑，也会安全收起它的按钮环，不触发连环误点！）
+                self._deselect_building()
             self._city_collect_scanned_once = True
             prof = getattr(self, "current_profile", None)
             if prof is not None:
@@ -3837,6 +4165,7 @@ class RoKTaskBot:
         "市政厅", "学院", "兵营", "靶场", "马厩", "攻城武器厂", "警戒塔",
         "城墙", "医院", "商栈", "联盟中心", "仓库", "酒馆", "斥候营地",
         "农场", "伐木场", "采石场", "金矿", "铁匠铺", "驿站", "纪念碑",
+        "工人小屋", "建筑工人小屋",
     )
     _PROFILE_NAME_TO_CAMP_KEY = {
         "兵营": "barracks",
@@ -3946,6 +4275,16 @@ class RoKTaskBot:
         self._current_cam_offset = (0.0, 0.0)
         self._current_zoom_steps = 0
         self._center_ref_gray = None
+
+    def clear_recorded_buildings(self, current_only: bool = True) -> int:
+        """Clear recorded building coords from disk & reset all runtime caches so next run re-scans."""
+        target_key = self.current_profile.key if (current_only and self.current_profile is not None) else None
+        cleared = self.profile_store.clear_buildings(key=target_key)
+        if self.current_profile is not None and (target_key is None or target_key == self.current_profile.key):
+            self.current_profile.clear_buildings()
+        self._reset_profile_runtime_caches()
+        self._log("INFO", f"[档案清理] 已清除 {cleared} 个执政官档案的建筑坐标，下次运行将重新扫描定位。")
+        return cleared
 
     def _estimate_frame_shift(
         self, ref_gray: np.ndarray, cur_frame: np.ndarray

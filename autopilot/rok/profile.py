@@ -100,6 +100,17 @@ class GovernorProfile:
         self.buildings[clean] = pts
         self.updated_at = time.time()
 
+    def clear_buildings(self) -> None:
+        """Clear all recorded building coordinates while preserving governor identity."""
+        self.buildings.clear()
+        if hasattr(self, "building_anchors"):
+            self.building_anchors.clear()
+        if hasattr(self, "tech_academy_pos"):
+            self.tech_academy_pos = None
+        if hasattr(self, "upgrade_building_positions"):
+            self.upgrade_building_positions.clear()
+        self.updated_at = time.time()
+
     def to_dict(self) -> dict:
         return {
             "key": self.key,
@@ -159,6 +170,26 @@ class ProfileStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {k: p.to_dict() for k, p in all_profiles.items()}
         self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def clear_buildings(self, key: Optional[str] = None) -> int:
+        """Clear recorded building coordinates for one profile (key) or all profiles (key=None).
+
+        Returns the number of profiles cleared.
+        """
+        all_profiles = self.load_all()
+        if not all_profiles:
+            return 0
+        count = 0
+        for pk, prof in all_profiles.items():
+            if key is not None and pk != key:
+                continue
+            prof.clear_buildings()
+            count += 1
+        if count > 0:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {k: p.to_dict() for k, p in all_profiles.items()}
+            self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return count
 
     def get_or_create(
         self, governor_id: str, name: str, alliance: str = ""
