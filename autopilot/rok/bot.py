@@ -32,7 +32,7 @@ REF_W, REF_H = 1280, 720
 
 POS_HOME_MAP_TOGGLE = (60, 640)        # Bottom-left City <-> World Map toggle (10,602,113,709)
 POS_MAGNIFIER = (60, 540)              # Bottom-left World Map Search magnifier
-POS_MAP_CENTER = (640, 320)            # Camera-centered target node/barbarian after Search
+POS_MAP_CENTER = (640, 360)            # Exact 50%/50% screen center target node/barbarian after Search
 POS_TAB_BARBARIAN = (255, 640)         # Search panel: Barbarians tab
 POS_TAB_FOOD = (450, 640)              # Search panel: Cropland / Food tab
 POS_TAB_WOOD = (640, 640)              # Search panel: Logging Camp / Wood tab
@@ -695,6 +695,18 @@ class RoKTaskBot:
             return
         self._tap_ref(tab_pos[0] - 95, 535, wait_after=0.45)
 
+    def _read_march_queue_count(self, frame: np.ndarray) -> Optional[tuple[int, int]]:
+        """Read right-side march queue indicator (e.g. '2/2', '3/5') via OCR, inspired by OSROKBOT."""
+        items = self._ocr_items(frame, roi_1280=ROI_MARCH_QUEUE_BAR, min_conf=0.35)
+        for it in items:
+            norm = self._normalize_ocr_text(it.text)
+            m = re.search(r"(?<!\d)(\d)\s*/\s*(\d)(?!\d)", norm)
+            if m:
+                curr, max_q = int(m.group(1)), int(m.group(2))
+                if 1 <= max_q <= 7 and 0 <= curr <= max_q:
+                    return curr, max_q
+        return None
+
     def _is_all_armies_busy(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> bool:
         if self._match_templates(
             frame,
@@ -702,6 +714,10 @@ class RoKTaskBot:
             threshold=0.86,
             roi_1280=ROI_MARCH_QUEUE_BAR,
         ) is not None:
+            return True
+        q_count = self._read_march_queue_count(frame)
+        if q_count is not None and q_count[0] >= q_count[1] > 0:
+            self._log("INFO", f"[队列检测] 识别到右侧行军队列已满 ({q_count[0]}/{q_count[1]})。")
             return True
         ocr_list = items if items is not None else self._ocr_items(frame, roi_1280=(260, 100, 980, 560))
         self._check_safety_guards(frame, ocr_list)
@@ -722,8 +738,9 @@ class RoKTaskBot:
         min_h_1280: int = 24,
         max_h_1280: int = 95,
         label: str = "青色按钮",
+        prefer_top: bool = False,
     ) -> Optional[MatchResult]:
-        """Locate RoK's bright cyan (#00CCFF) action button (Gather / New Troops / Upgrade) by colour/shape."""
+        """Locate RoK's bright cyan (#00CCFF) action button (Gather / New Troops / Upgrade / GO) by colour/shape."""
         import cv2
 
         if frame is None or frame.ndim != 3:
@@ -752,7 +769,7 @@ class RoKTaskBot:
             if not (min_w <= cw <= max_w and min_h <= ch <= max_h):
                 continue
             aspect = cw / float(ch)
-            if not (1.7 <= aspect <= 6.8):
+            if not (1.3 <= aspect <= 6.8):
                 continue
             filled = np.zeros_like(mask)
             cv2.drawContours(filled, [cnt], -1, 255, thickness=-1)
@@ -760,7 +777,8 @@ class RoKTaskBot:
             if fill_ratio < 0.58:
                 continue
             cy = ry + y + ch // 2
-            score = (cy / float(h)) * 1.5 + fill_ratio + min(cw / float(w), 0.25)
+            y_term = ((h - cy) / float(h)) * 1.5 if prefer_top else (cy / float(h)) * 1.5
+            score = y_term + fill_ratio + min(cw / float(w), 0.25)
             if score > best_score:
                 best_score = score
                 best = MatchResult(
@@ -981,6 +999,15 @@ class RoKTaskBot:
             res_name, tab_pos = resource_tabs.get(res_key, ("农田/粮食", POS_TAB_FOOD))
             self._log("INFO", f"[野外采集 第{r + 1}/{self.config.gather_rounds}队] 正在搜索【{res_name}】...")
 
+            # Fast check: if already on World Map and march queue bar shows full (e.g. 2/2, 5/5), stop early
+            pre_frame = self._capture()
+            pre_state, _ = self.detect_gui_state(pre_frame)
+            if pre_state == "MAP":
+                q_pre = self._read_march_queue_count(pre_frame)
+                if q_pre is not None and q_pre[0] >= q_pre[1] > 0:
+                    self._log("INFO", f"[野外采集] 行军队列已满 ({q_pre[0]}/{q_pre[1]})，跳过采集搜索。")
+                    break
+
             if not self._ensure_world_map_search_open():
                 self._log("WARN", "[野外采集] 未能打开野外搜索面板，跳过本轮。")
                 break
@@ -1014,12 +1041,12 @@ class RoKTaskBot:
                 self._dismiss_popups_safely(2)
                 continue
 
-            # Let the world map camera pan settle, then try clicking the centered resource node
+            # Let the world map camera pan settle, then try clicking exact screen center (640, 360) first
             self._sleep(0.4)
             frame_node = self._capture()
             node_items: list[MatchResult] = []
             node_popup_open = False
-            for pt in (POS_MAP_CENTER, (640, 360), (640, 390)):
+            for pt in (POS_MAP_CENTER, (640, 320), (640, 390)):
                 self._tap_ref(*pt, wait_after=1.0)
                 frame_node = self._capture()
                 node_items = self._ocr_items(frame_node, roi_1280=(120, 100, 1100, 580))
@@ -1147,6 +1174,14 @@ class RoKTaskBot:
             self._check_control()
             self._log("INFO", f"[打野蛮人 第{r + 1}/{self.config.barbarian_rounds}轮] 搜索野蛮人...")
 
+            pre_frame = self._capture()
+            pre_state, _ = self.detect_gui_state(pre_frame)
+            if pre_state == "MAP":
+                q_pre = self._read_march_queue_count(pre_frame)
+                if q_pre is not None and q_pre[0] >= q_pre[1] > 0:
+                    self._log("INFO", f"[打野蛮人] 行军队列已满 ({q_pre[0]}/{q_pre[1]})，跳过打野搜索。")
+                    break
+
             if not self._ensure_world_map_search_open():
                 self._log("WARN", "[打野蛮人] 未能打开野外搜索面板，跳过本轮。")
                 break
@@ -1179,19 +1214,22 @@ class RoKTaskBot:
                 self._dismiss_popups_safely(2)
                 continue
 
-            # Tap map center (640, 320) to select the barbarian
-            self._tap_ref(*POS_MAP_CENTER, wait_after=1.0)
-
-            # Tap "Attack / 攻击"
-            atk = self._find_and_tap_button(
-                ocr_pattern=r"(?:攻击|\bAttack\b)",
-                templates=("attack_button.png",),
-                tpl_threshold=0.72,
-                roi_1280=ROI_NODE_ACTION,
-                timeout=3.0,
-                wait_after=1.1,
-                label="攻击",
-            )
+            # Let pan settle, then try exact screen center (640, 360) and fallbacks to open Attack popup
+            self._sleep(0.35)
+            atk: Optional[MatchResult] = None
+            for pt in (POS_MAP_CENTER, (640, 320), (640, 390)):
+                self._tap_ref(*pt, wait_after=1.0)
+                atk = self._find_and_tap_button(
+                    ocr_pattern=r"(?:攻击|\bAttack\b)",
+                    templates=("attack_button.png",),
+                    tpl_threshold=0.72,
+                    roi_1280=ROI_NODE_ACTION,
+                    timeout=1.6,
+                    wait_after=1.1,
+                    label="攻击",
+                )
+                if atk is not None:
+                    break
             if atk is None:
                 self._log("WARN", "[打野蛮人] 未检测到【攻击/Attack】按钮，尝试下一轮。")
                 continue
@@ -1484,10 +1522,76 @@ class RoKTaskBot:
             self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=1.8)
         self._ensure_home_city()
 
+    def _find_prereq_go_button(self, frame: np.ndarray, items: list[MatchResult]) -> Optional[MatchResult]:
+        """Locate the prerequisite '前往 / GO' button inside the Building Upgrade modal.
+
+        Uses 3 tiers so Chinese UI and deep prerequisite chains don't stall:
+        1. `go_btn.png` template (English client)
+        2. Low-confidence bilingual OCR (`前往|去升级|去建造|Go`, min_conf=0.28)
+        3. Upper-right small cyan button detector when no Speed Up is present and prerequisites are unmet
+        """
+        roi_prereq = (640, 130, 580, 450)
+        go_hit = self._match_templates(frame, ("go_btn.png",), threshold=0.72, roi_1280=roi_prereq)
+        if go_hit is not None:
+            return go_hit
+
+        go_re = r"(?:前往|去升级|去建造|\bGo\b)"
+        go_exclude = r"获取|购买|Get|Buy|Speed|加速"
+
+        def _pick_topmost_go(cands: list[MatchResult]) -> Optional[MatchResult]:
+            matched = [
+                it
+                for it in cands
+                if it.center is not None
+                and self._normalize_ocr_text(it.text)
+                and not re.search(go_exclude, self._normalize_ocr_text(it.text), flags=re.IGNORECASE)
+                and re.search(go_re, self._normalize_ocr_text(it.text), flags=re.IGNORECASE)
+            ]
+            if not matched:
+                return None
+            return min(matched, key=lambda it: it.center[1] if it.center is not None else 9999)
+
+        prereq_items = self._filter_items_in_roi(frame, items, roi_1280=roi_prereq)
+        hit = _pick_topmost_go(prereq_items)
+        if hit is not None:
+            return hit
+
+        # Dedicated lower-confidence OCR pass for blue-on-cyan "前往" / "GO" text
+        low_items = self._ocr_items(frame, roi_1280=roi_prereq, min_conf=0.28)
+        hit = _pick_topmost_go(low_items)
+        if hit is not None:
+            return hit
+
+        # Cyan small-button fallback in upper-right prerequisite column (exclude Speed Up rows)
+        speed_in_list = self._find_regex_in_items(prereq_items + low_items, r"加速|Speed\s*Up|升级中|Upgrading")
+        if speed_in_list is None:
+            has_req_cue = (
+                self._find_regex_in_items(items, r"前置|条件|需要|Requirements?|Lv\.?\s*\d+|等级")
+                is not None
+            )
+            bottom_upg_cyan = self._find_cyan_action_button(
+                frame, roi_1280=(600, 480, 560, 210), label="bottom_upgrade_check"
+            )
+            if has_req_cue or bottom_upg_cyan is None:
+                cyan_go = self._find_cyan_action_button(
+                    frame,
+                    roi_1280=(820, 175, 380, 305),
+                    min_w_1280=42,
+                    max_w_1280=175,
+                    min_h_1280=20,
+                    max_h_1280=68,
+                    label="青色前往按钮",
+                    prefer_top=True,
+                )
+                if cyan_go is not None:
+                    return cyan_go
+
+        return None
+
     def task_upgrade_building(self) -> bool:
         """Multi-building prerequisite-aware upgrade (City Hall + other buildings) using green-hex detection."""
         self._set_task("自动建筑升级")
-        self._log("INFO", ">>> 开始任务：自动建筑升级（主城 + 其他建筑并行升级 + 绿色六边形按钮 + 前置跳转）")
+        self._log("INFO", ">>> 开始任务：自动建筑升级（主城 + 其他建筑并行升级 + 绿色六边形按钮 + 深层前置跳转）")
 
         self._ring_anchor = None
         self.last_upgraded_count = 0
@@ -1522,7 +1626,12 @@ class RoKTaskBot:
 
         def _traverse_upgrade_chain(initial_label: str) -> str:
             nonlocal camera_panned
-            for _depth in range(6):
+            go_hops = 0
+            max_go_hops = 8
+            just_jumped_go = False
+            pan_waits = 0
+
+            for _depth in range(20):
                 frame2 = self._capture()
                 items2 = self._ocr_items(frame2)
                 self._check_safety_guards(frame2, items2)
@@ -1538,7 +1647,26 @@ class RoKTaskBot:
                 # If we just landed on a building action bar (modal NOT open yet), tap the green hexagon Upgrade button
                 if not self._is_upgrade_modal_open(frame2, items2):
                     if self._open_selected_building_upgrade_modal(frame2, items2):
+                        just_jumped_go = False
+                        pan_waits = 0
                         continue
+
+                    # Handle unbuilt prerequisite ("建造 / Build") if GO jumped to an empty building slot
+                    if just_jumped_go:
+                        ring_items = self._filter_items_in_roi(frame2, items2, roi_1280=self._ring_search_roi())
+                        build_hit = self._find_regex_in_items(
+                            [it for it in ring_items if len(self._normalize_ocr_text(it.text)) <= 8],
+                            r"^(?:建造|Build)$",
+                        )
+                        if build_hit is not None and build_hit.center is not None:
+                            self._emit_frame(frame2, [build_hit])
+                            self.driver.tap(build_hit.center[0], build_hit.center[1], jitter=3)
+                            self._log("INFO", f"[建筑升级 {initial_label}] 前置建筑尚未建造，点击【{build_hit.text}】...")
+                            just_jumped_go = False
+                            pan_waits = 0
+                            self._sleep(1.2)
+                            continue
+
                     ring_busy = _has_ring_busy_cue(frame2, items2)
                     if ring_busy is not None:
                         self._log(
@@ -1546,6 +1674,13 @@ class RoKTaskBot:
                             f"[建筑升级 {initial_label}] 该建筑操作栏显示【{ring_busy.text or ring_busy.label}】（升级中），尝试下一座建筑。",
                         )
                         return "skip_building"
+
+                    # Camera pan across city after tapping GO can take >1.5s: wait briefly before giving up
+                    if just_jumped_go and pan_waits < 2:
+                        pan_waits += 1
+                        self._sleep(0.55)
+                        continue
+
                     # Report non-HUD OCR texts (below y=110) so top resource bar doesn't hide action bar text
                     body_items = self._filter_items_in_roi(frame2, items2, roi_1280=(0, 110, REF_W, REF_H - 110))
                     seen_body = [self._normalize_ocr_text(it.text) for it in body_items if it.text.strip()][:12]
@@ -1558,21 +1693,31 @@ class RoKTaskBot:
                     )
                     return "not_found"
 
+                just_jumped_go = False
+                pan_waits = 0
+
                 # --- Inside Upgrade Modal ---
                 # Priority B: Missing prerequisite ("前往 / GO") -> jump to prerequisite building!
-                go_hit = self._match_templates(
-                    frame2, ("go_btn.png",), threshold=0.74, roi_1280=(680, 140, 520, 440)
-                )
-                if go_hit is None:
-                    prereq_items = self._filter_items_in_roi(frame2, items2, roi_1280=(680, 140, 520, 440))
-                    go_hit = self._find_regex_in_items(prereq_items, r"(?:前往|\bGo\b)")
+                go_hit = self._find_prereq_go_button(frame2, items2)
                 if go_hit is not None and go_hit.center is not None:
+                    if go_hops >= max_go_hops:
+                        self._log(
+                            "WARN",
+                            f"[建筑升级 {initial_label}] 连续前置跳转已达 {max_go_hops} 层上限，跳过该建筑以防死循环。",
+                        )
+                        self._dismiss_popups_safely(2)
+                        return "skip_building"
+                    go_hops += 1
                     self._emit_frame(frame2, [go_hit])
                     self.driver.tap(go_hit.center[0], go_hit.center[1], jitter=4)
                     self._ring_anchor = (640, 360)
                     camera_panned = True
-                    self._log("INFO", f"[建筑升级 {initial_label}] 检测到前置建筑未达标，点击【前往/GO】跳转前置建筑...")
-                    self._sleep(1.6)
+                    just_jumped_go = True
+                    self._log(
+                        "INFO",
+                        f"[建筑升级 {initial_label}] 检测到前置建筑未达标（第 {go_hops} 层前置），点击【前往/GO】({go_hit.center[0]}, {go_hit.center[1]}) 跳转...",
+                    )
+                    self._sleep(1.5)
                     continue
 
                 # Priority C1: All builder queues are full -> stop immediately
@@ -1663,6 +1808,24 @@ class RoKTaskBot:
                         self._dismiss_popups_safely(3)
                         return "skip_building"
 
+                    # If the Upgrade modal did NOT close and didn't transition to Speed Up / Free,
+                    # don't falsely claim success (e.g. disabled Upgrade button with unmet prereqs)
+                    if self._is_upgrade_modal_open(after_frame, after_items):
+                        started_cue = self._find_regex_in_items(after_items, r"加速|免费|升级中|Speed\s*Up|\bFree\b|Upgrading")
+                        if started_cue is None:
+                            if self._find_prereq_go_button(after_frame, after_items) is not None and go_hops < max_go_hops:
+                                self._log(
+                                    "INFO",
+                                    f"[建筑升级 {initial_label}] 点击升级后弹窗未关闭且发现前置【前往/GO】，继续跳转前置建筑...",
+                                )
+                                continue
+                            self._log(
+                                "WARN",
+                                f"[建筑升级 {initial_label}] 点击升级后弹窗仍未关闭（可能前置未满足或按钮不可点），跳过该建筑。",
+                            )
+                            self._dismiss_popups_safely(2)
+                            return "skip_building"
+
                     self._log("SUCCESS", f"[建筑升级 {initial_label}] 校验通过，已成功启动建筑升级！")
                     return "upgraded"
 
@@ -1674,7 +1837,8 @@ class RoKTaskBot:
                 )
                 return "not_found"
 
-            return "not_found"
+            self._log("WARN", f"[建筑升级 {initial_label}] 连续跳转步数达到上限，跳过该建筑。")
+            return "skip_building"
 
         # Initial frame inspection: handle Free speedup or an already-open upgrade modal/ring
         frame = self._capture()
@@ -1716,31 +1880,40 @@ class RoKTaskBot:
                 self._recenter_home_city()
                 camera_panned = False
             self._ensure_home_city()
-            self._ring_anchor = (bx, by)
-            self._log("INFO", f"[建筑升级 目标#{idx + 1}/{len(targets)}] 点击指定建筑 ({bx}, {by})...")
-            self._tap_ref(bx, by, wait_after=1.1, jitter=4)
+            try:
+                self._ring_anchor = (bx, by)
+                self._log("INFO", f"[建筑升级 目标#{idx + 1}/{len(targets)}] 点击指定建筑 ({bx}, {by})...")
+                self._tap_ref(bx, by, wait_after=1.1, jitter=4)
 
-            # If a floating bubble absorbed the 1st tap, tap once more to select the building
-            chk_frame = self._capture()
-            chk_items = self._ocr_items(chk_frame)
-            if (
-                not self._is_upgrade_modal_open(chk_frame, chk_items)
-                and not _has_ring_upgrade_cue(chk_frame, chk_items)
-                and _has_ring_busy_cue(chk_frame, chk_items) is None
-            ):
-                self._log("INFO", f"[建筑升级 目标#{idx + 1}] 首次点击未弹出环形菜单（可能先收了气泡），再点一次...")
-                self._tap_ref(bx, by, wait_after=1.1, jitter=3)
+                # If a floating bubble absorbed the 1st tap, tap once more to select the building
+                chk_frame = self._capture()
+                chk_items = self._ocr_items(chk_frame)
+                if (
+                    not self._is_upgrade_modal_open(chk_frame, chk_items)
+                    and not _has_ring_upgrade_cue(chk_frame, chk_items)
+                    and _has_ring_busy_cue(chk_frame, chk_items) is None
+                ):
+                    self._log("INFO", f"[建筑升级 目标#{idx + 1}] 首次点击未弹出环形菜单（可能先收了气泡），再点一次...")
+                    self._tap_ref(bx, by, wait_after=1.1, jitter=3)
 
-            outcome = _traverse_upgrade_chain(f"目标#{idx + 1}")
-            if outcome == "upgraded":
-                upgraded_count += 1
-                if upgraded_count < max_starts:
-                    self._dismiss_popups_safely(2)
-            elif outcome == "queue_full":
-                queue_full = True
-                break
-            else:
-                self._dismiss_popups_safely(1)
+                outcome = _traverse_upgrade_chain(f"目标#{idx + 1}")
+                if outcome == "upgraded":
+                    upgraded_count += 1
+                    if upgraded_count < max_starts:
+                        self._dismiss_popups_safely(2)
+                elif outcome == "queue_full":
+                    queue_full = True
+                    break
+                else:
+                    self._dismiss_popups_safely(1)
+            except _BotAborted:
+                raise
+            except Exception as exc:
+                self._log(
+                    "WARN",
+                    f"[建筑升级 目标#{idx + 1}] 执行异常（{exc}），已跳过该建筑并尝试下一座...",
+                )
+                self._recover_between_tasks(f"建筑升级目标#{idx + 1}")
 
         self.last_upgraded_count = upgraded_count
         self._dismiss_popups_safely(2)
@@ -1780,7 +1953,7 @@ class RoKTaskBot:
         self._log("INFO", f"[任务领取] 本轮共领取 {claimed} 项任务奖励。")
         return claimed
 
-    def task_alliance_help(self) -> None:
+    def task_alliance_help(self) -> bool:
         """Open Alliance panel cleanly using menu_opened.png detection and tap Help All."""
         self._set_task("自动联盟帮助")
         self._log("INFO", ">>> 开始任务：自动联盟帮助")
@@ -1790,7 +1963,7 @@ class RoKTaskBot:
         self._tap_ref(*POS_ALLIANCE_BTN, wait_after=1.6)
         self._tap_ref(*POS_ALLIANCE_HELP_ENTRY, wait_after=1.1)
 
-        self._find_and_tap_button(
+        hit = self._find_and_tap_button(
             ocr_pattern=r"(?:帮助|\bHelp\b)",
             templates=("alliance_help_button.png",),
             tpl_threshold=0.74,
@@ -1801,13 +1974,36 @@ class RoKTaskBot:
             fallback_pos=POS_ALLIANCE_HELP_ALL,
         )
         self._dismiss_popups_safely(3)
+        return hit is not None
 
     # =========================================================================
-    # Main Loop
+    # Task Fault Isolation & Main Loop
     # =========================================================================
+
+    def _recover_between_tasks(self, prev_task: str) -> None:
+        """Clean up any leftover modal safely between tasks (OSROKBOT-style state recovery without BACK)."""
+        self._check_control()
+        try:
+            self._dismiss_popups_safely(2)
+        except _BotAborted:
+            raise
+        except Exception as exc:
+            self._log("WARN", f"[{prev_task}] 清理残留弹窗时发生异常（{exc}），将继续执行下一任务。")
+
+    def _run_task_safely(self, label: str, fn: Callable[[], object]) -> tuple[bool, object]:
+        """Run one task with fault isolation: any non-abort failure skips to the next task instead of stopping."""
+        self._check_control()
+        try:
+            return True, fn()
+        except _BotAborted:
+            raise
+        except Exception as exc:
+            self._log("WARN", f"[{label}] 执行受阻或出错（{exc}），已跳过并继续执行下一个任务...")
+            self._recover_between_tasks(label)
+            return False, None
 
     def run(self, max_cycles: int = 0) -> bool:
-        """Run all enabled tasks in sequence, resting between cycles if loop_forever is enabled."""
+        """Run all enabled tasks in sequence; a failing task never blocks subsequent tasks or future cycles."""
         self._stop_event.clear()
         self._pause_event.set()
         self.cycles_completed = 0
@@ -1828,35 +2024,57 @@ class RoKTaskBot:
                 any_action_succeeded = False
 
                 if self.config.enable_tutorial:
-                    self.task_tutorial()
-                    summary_parts.append("新手教程: 已巡检")
-                    any_action_succeeded = True
+                    ok, _ = self._run_task_safely("新手教程", self.task_tutorial)
+                    if ok:
+                        summary_parts.append("新手教程: 已巡检")
+                        any_action_succeeded = True
+                    else:
+                        summary_parts.append("新手教程: 已跳过(异常)")
                 if self.config.enable_quests:
-                    claimed = self.task_claim_quests()
-                    summary_parts.append(f"任务领取: {claimed}项")
-                    if claimed > 0:
-                        any_action_succeeded = True
+                    ok, claimed_val = self._run_task_safely("任务领取", self.task_claim_quests)
+                    if ok:
+                        claimed = int(claimed_val or 0)
+                        summary_parts.append(f"任务领取: {claimed}项")
+                        if claimed > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("任务领取: 已跳过(异常)")
                 if self.config.enable_alliance_help:
-                    self.task_alliance_help()
-                    summary_parts.append("联盟帮助: 已执行")
-                    any_action_succeeded = True
+                    ok, _ = self._run_task_safely("联盟帮助", self.task_alliance_help)
+                    if ok:
+                        summary_parts.append("联盟帮助: 已执行")
+                        any_action_succeeded = True
+                    else:
+                        summary_parts.append("联盟帮助: 已跳过(异常)")
                 if self.config.enable_upgrade:
-                    upgraded = self.task_upgrade_building()
-                    summary_parts.append(
-                        f"建筑升级: 已启动{self.last_upgraded_count}座" if upgraded else "建筑升级: 未启动"
-                    )
-                    if upgraded:
-                        any_action_succeeded = True
+                    ok, upg_val = self._run_task_safely("建筑升级", self.task_upgrade_building)
+                    if ok:
+                        upgraded = bool(upg_val)
+                        summary_parts.append(
+                            f"建筑升级: 已启动{self.last_upgraded_count}座" if upgraded else "建筑升级: 未启动"
+                        )
+                        if upgraded:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("建筑升级: 已跳过(异常)")
                 if self.config.enable_gather:
-                    g_cnt = self.task_gather_resource()
-                    summary_parts.append(f"野外采集: 派出{g_cnt}队")
-                    if g_cnt > 0:
-                        any_action_succeeded = True
+                    ok, g_val = self._run_task_safely("野外采集", self.task_gather_resource)
+                    if ok:
+                        g_cnt = int(g_val or 0)
+                        summary_parts.append(f"野外采集: 派出{g_cnt}队")
+                        if g_cnt > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("野外采集: 已跳过(异常)")
                 if self.config.enable_barbarians:
-                    b_cnt = self.task_attack_barbarians()
-                    summary_parts.append(f"打野蛮人: 派出{b_cnt}队")
-                    if b_cnt > 0:
-                        any_action_succeeded = True
+                    ok, b_val = self._run_task_safely("打野蛮人", self.task_attack_barbarians)
+                    if ok:
+                        b_cnt = int(b_val or 0)
+                        summary_parts.append(f"打野蛮人: 派出{b_cnt}队")
+                        if b_cnt > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("打野蛮人: 已跳过(异常)")
 
                 summary_str = " | ".join(summary_parts) if summary_parts else "无勾选任务"
                 if any_action_succeeded:

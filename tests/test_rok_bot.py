@@ -484,7 +484,7 @@ def test_upgrade_high_building_finds_bottom_action_bar_hex(monkeypatch) -> None:
 
 
 def test_gather_retries_center_and_uses_cyan_button(monkeypatch) -> None:
-    """Corrupted *_new templates must be gone; Gather retries (640,360), skips 'Gathering Speed', and clicks cyan button."""
+    """Corrupted *_new templates must be gone; Gather tries (640,360) first, retries (640,320), skips 'Gathering Speed', and clicks cyan button."""
     assert not (DEFAULT_ROK_ASSETS_DIR / "resource_gather_button_new.png").exists()
     assert not (DEFAULT_ROK_ASSETS_DIR / "new_troops_button_new.png").exists()
 
@@ -503,8 +503,8 @@ def test_gather_retries_center_and_uses_cyan_button(monkeypatch) -> None:
             state["screen"] = "search_open"
         elif s == "search_open" and abs(x - 450) < 40 and abs(y - 450) < 40:
             state["screen"] = "node_centered"
-        elif s == "node_centered" and abs(x - 640) < 20 and abs(y - 360) < 20:
-            # First tap (640, 320) intentionally misses; retry (640, 360) opens popup!
+        elif s == "node_centered" and abs(x - 640) < 20 and abs(y - 320) < 20:
+            # First tap (640, 360) intentionally misses; retry (640, 320) opens popup!
             state["screen"] = "node_popup"
         elif s == "node_popup" and 860 <= x <= 1040 and 480 <= y <= 526:
             state["screen"] = "troop_select"
@@ -542,12 +542,166 @@ def test_gather_retries_center_and_uses_cyan_button(monkeypatch) -> None:
 
     dispatched = bot.task_gather_resource()
     assert dispatched == 1
-    assert (640, 320) in driver.taps
     assert (640, 360) in driver.taps
+    assert (640, 320) in driver.taps
     # Must NOT click "Gathering Speed +25%" at (860, 340)
     assert all(not (abs(tx - 860) < 30 and abs(ty - 340) < 25) for tx, ty in driver.taps)
     # Must click inside the cyan Gather button rectangle (860..1040, 480..526)
     assert any(860 <= tx <= 1040 and 480 <= ty <= 526 for tx, ty in driver.taps)
+
+
+def test_upgrade_deep_4_level_prerequisite_chain_with_cyan_go(monkeypatch) -> None:
+    """Deep 4-hop chain (CH -> Wall -> Tavern -> Quarry -> Farm) must not stall at old 6-step cap; handles cyan-only GO too."""
+    # Level 0..3 need prerequisites; Level 4 (Farm) is ready to upgrade!
+    state = {"phase": "city", "level": 0, "pan_ticks": 0}
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+
+    ring_frame = city_frame.copy()
+    hex_cx, hex_cy = 640, 620
+    _draw_green_hex_upgrade(ring_frame, hex_cx, hex_cy, r=32)
+
+    modal_frame = city_frame.copy()
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    # Modal with ONLY a bright cyan small '前往' button at (950, 240, 90, 38) and NO OCR text for it
+    modal_cyan_go_frame = modal_frame.copy()
+    cv2.rectangle(modal_cyan_go_frame, (950, 240), (1040, 278), (255, 204, 0), -1)
+
+    def make_frame() -> np.ndarray:
+        if state["phase"] == "panning":
+            state["pan_ticks"] += 1
+            if state["pan_ticks"] >= 2:
+                state["phase"] = "ring"
+                return ring_frame
+            return city_frame
+        if state["phase"] == "ring":
+            return ring_frame
+        if state["phase"] == "modal":
+            if state["level"] == 2:
+                return modal_cyan_go_frame
+            return modal_frame
+        return city_frame
+
+    def on_tap(x: int, y: int) -> None:
+        p = state["phase"]
+        if p == "city" and abs(x - 500) < 30 and abs(y - 300) < 30:
+            state["phase"] = "ring"
+            state["level"] = 0
+        elif p == "ring" and abs(x - hex_cx) < 35 and abs(y - hex_cy) < 35:
+            state["phase"] = "modal"
+        elif p == "modal" and state["level"] < 4:
+            # Level 2 uses cyan GO at (950..1040, 240..278); others use OCR 前往 at (990, 260)
+            if 930 <= x <= 1060 and 220 <= y <= 290:
+                state["level"] += 1
+                state["pan_ticks"] = 0
+                state["phase"] = "panning" if state["level"] == 3 else "ring"
+        elif p == "modal" and state["level"] == 4 and abs(x - 860) < 50 and abs(y - 560) < 40:
+            state["phase"] = "upgrading"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(upgrade_attempts=1, upgrade_building_positions=[(500, 300)]),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+        if state["phase"] != "modal":
+            return []
+        lvl = state["level"]
+        if lvl in (0, 1, 3):
+            return [
+                _make_item(f"前置条件 Lv.{lvl + 5}", 760, 260),
+                _make_item("前往", 990, 260),
+                _make_item("升级", 860, 560),
+            ]
+        if lvl == 2:
+            # Simulate OCR failing to read blue-on-cyan "前往" -> must fall back to cyan GO button!
+            return [
+                _make_item("前置条件 采石场 Lv.8", 760, 260),
+                _make_item("升级", 860, 560),
+            ]
+        return [_make_item("建筑战力 +120", 640, 220), _make_item("升级", 860, 560)]
+
+    monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+
+    assert bot.task_upgrade_building() is True
+    assert state["level"] == 4
+    assert state["phase"] == "upgrading"
+
+
+def test_run_skips_failing_tasks_and_continues_to_next_task(monkeypatch) -> None:
+    """If one or more tasks throw unexpected errors or get stuck, run() must skip them and execute the remaining tasks."""
+    logs: list[tuple[str, str]] = []
+    executed: list[str] = []
+    driver = _ScriptedDriver()
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            enable_tutorial=False,
+            enable_quests=True,
+            enable_alliance_help=False,
+            enable_upgrade=True,
+            enable_gather=True,
+            enable_barbarians=True,
+            loop_forever=False,
+        ),
+        callbacks=RoKCallbacks(on_log=lambda lvl, msg: logs.append((lvl, msg))),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+
+    def failing_quests() -> int:
+        executed.append("quests")
+        raise RuntimeError("transient ADB screenshot error")
+
+    def failing_upgrade() -> bool:
+        executed.append("upgrade")
+        raise ValueError("unexpected modal crop")
+
+    def ok_gather() -> int:
+        executed.append("gather")
+        return 2
+
+    def ok_barbs() -> int:
+        executed.append("barbarians")
+        return 1
+
+    monkeypatch.setattr(bot, "task_claim_quests", failing_quests)
+    monkeypatch.setattr(bot, "task_upgrade_building", failing_upgrade)
+    monkeypatch.setattr(bot, "task_gather_resource", ok_gather)
+    monkeypatch.setattr(bot, "task_attack_barbarians", ok_barbs)
+
+    ok = bot.run(max_cycles=1)
+    assert ok is True
+    assert executed == ["quests", "upgrade", "gather", "barbarians"]
+    assert any(lvl == "WARN" and "任务领取" in msg and "继续执行下一个任务" in msg for lvl, msg in logs)
+    assert any(lvl == "WARN" and "建筑升级" in msg and "继续执行下一个任务" in msg for lvl, msg in logs)
+    assert any(lvl == "SUCCESS" and "野外采集: 派出2队" in msg and "打野蛮人: 派出1队" in msg for lvl, msg in logs)
+
+
+def test_march_queue_ocr_skips_gather_when_full(monkeypatch) -> None:
+    """Direct OCR march-queue count ('2/2' on World Map) stops gather before wasting clicks on Search."""
+    driver = _ScriptedDriver()
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(enable_gather=True, gather_rounds=3),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "detect_gui_state", lambda _f: ("MAP", None))
+    monkeypatch.setattr(
+        bot,
+        "_ocr_items",
+        lambda _f, roi_1280=None, min_conf=0.42: [_make_item("2/2", 1220, 140)]
+        if roi_1280 is not None and roi_1280[0] >= 1100
+        else [],
+    )
+
+    assert bot.task_gather_resource() == 0
+    assert driver.taps == []
+
 
 
 
