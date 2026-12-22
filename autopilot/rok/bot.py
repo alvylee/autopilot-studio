@@ -2485,6 +2485,52 @@ class RoKTaskBot:
             )
         return False
 
+    def _find_blue_hex_research(self, frame: np.ndarray) -> Optional[MatchResult]:
+        """Find the blue hexagon (white flask) Research button in the bottom building action bar."""
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return None
+        h, w = frame.shape[:2]
+        roi = self._scale_roi(frame, (140, 470, 1000, 250))
+        rx, ry = max(0, roi.x), max(0, roi.y)
+        rw, rh = min(w - rx, roi.w), min(h - ry, roi.h)
+        if rw < 10 or rh < 10:
+            return None
+        sub = frame[ry : ry + rh, rx : rx + rw]
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        blue = cv2.inRange(hsv, (95, 110, 90), (125, 255, 255))
+        blue = cv2.morphologyEx(blue, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        bright = cv2.inRange(hsv, (0, 0, 190), (179, 90, 255))
+        s = min(w / float(REF_W), h / float(REF_H))
+        contours, _ = cv2.findContours(blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best, best_score = None, 0.0
+        for cnt in contours:
+            x, y, cw, ch = cv2.boundingRect(cnt)
+            if not (28 * s <= cw <= 140 * s and 28 * s <= ch <= 140 * s):
+                continue
+            if not 0.7 <= cw / float(ch) <= 1.4:
+                continue
+            fill = cv2.contourArea(cnt) / float(cw * ch)
+            inner = bright[y + ch // 5 : y + ch - ch // 5, x + cw // 5 : x + cw - cw // 5]
+            white = float(inner.mean()) / 255.0 if inner.size else 0.0
+            if fill < 0.45 or white < 0.04:
+                continue
+            score = fill + white
+            if score > best_score:
+                best_score = score
+                best = (rx + x + cw // 2, ry + y + ch // 2, cw, ch)
+        if best is None:
+            return None
+        cx, cy, cw, ch = best
+        return MatchResult(
+            found=True,
+            rect=Rect(cx - cw // 2, cy - ch // 2, cw, ch),
+            confidence=float(min(1.0, 0.5 + best_score / 4.0)),
+            text="",
+            label="蓝色六边形研究按钮",
+        )
+
     def _open_academy_research_panel(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
         """From a selected Academy's bottom action bar, tap the blue-flask Research button."""
         if self._is_tech_branch_chooser_open(items) or self._is_tech_tree_open(frame, items):
@@ -2505,16 +2551,17 @@ class RoKTaskBot:
             self._sleep(1.2)
             return True
 
-        # 2. Short bilingual OCR label in action bar
-        bar_items = self._filter_items_in_roi(frame, items, roi_1280=roi_bar)
-        ocr_hit = self._find_regex_in_items(
-            [it for it in bar_items if len(self._normalize_ocr_text(it.text)) <= 10],
-            r"^(?:研究|科技|Research|Technology)$",
-        )
-        if ocr_hit is not None and ocr_hit.center is not None:
-            self._emit_frame(frame, [ocr_hit])
-            self.driver.tap(ocr_hit.center[0], ocr_hit.center[1], jitter=3)
-            self._log("INFO", f"[自动科技] 点击学院操作栏【{ocr_hit.text}】，正在进入科技界面...")
+        # 2. Colour/shape fallback: blue hexagon with white flask inside.
+        #    NOTE: the floating "研究/Research" bubble over the Academy is NOT clickable
+        #    (it is only a status indicator), so plain OCR text is never tapped.
+        blue = self._find_blue_hex_research(frame)
+        if blue is not None and blue.center is not None:
+            self._emit_frame(frame, [blue])
+            self.driver.tap(blue.center[0], blue.center[1], jitter=3)
+            self._log(
+                "INFO",
+                f"[自动科技] 颜色识别命中蓝色六边形烧瓶按钮 ({blue.center[0]}, {blue.center[1]})，正在进入科技界面...",
+            )
             self._sleep(1.2)
             return True
 
@@ -2732,7 +2779,7 @@ class RoKTaskBot:
             self._check_safety_guards(chk_frame, chk_items)
 
             # Check if Academy itself is busy/upgrading or if 1st tap only collected a finished research bubble
-            bar_items = self._filter_items_in_roi(chk_frame, chk_items, roi_1280=self._ring_search_roi())
+            bar_items = self._filter_items_in_roi(chk_frame, chk_items, roi_1280=(140, 470, 1000, 250))
             busy_bar = self._find_regex_in_items(bar_items, r"加速|Speed\s*Up|升级中|Upgrading|研究中|Researching")
             if busy_bar is not None:
                 self._log("INFO", f"[自动科技] 学院操作栏显示【{busy_bar.text}】（正在升级或研究中），跳过本轮。")
