@@ -250,47 +250,87 @@ def test_safety_guard_exit_game_clicks_cancel(monkeypatch) -> None:
 
 
 def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
-    state = {"screen": "free_btn"}
+    """Full RoK flow: Quest building GO -> City Ring (info icon) -> Modal ('Building Requirements') -> Prereq GO -> Ring -> Modal Upgrade."""
+    state = {"screen": "city_idle"}
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+
+    ring_info_frame = city_frame.copy()
+    icx, icy = _paste_tpl(ring_info_frame, "building_info_button.png", 520, 460)
+
+    modal_frame = city_frame.copy()
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    def make_frame() -> np.ndarray:
+        if state["screen"] == "city_ring_ch":
+            return ring_info_frame
+        if state["screen"] in ("quests_main", "modal_ch_prereq", "modal_wall_ready"):
+            return modal_frame
+        return city_frame
 
     def on_tap(x: int, y: int) -> None:
-        if state["screen"] == "free_btn" and abs(x - 650) < 60:
-            state["screen"] = "panel_prereq_missing"
-        elif state["screen"] == "panel_prereq_missing" and abs(x - 940) < 60:
-            state["screen"] = "panel_prereq_ready"
-        elif state["screen"] == "panel_prereq_ready" and abs(x - 860) < 60:
-            state["screen"] = "city_idle"
+        s = state["screen"]
+        if s == "city_idle" and x < 100 and y < 220:
+            state["screen"] = "quests_main"
+        elif s == "quests_main" and abs(x - 940) < 50 and abs(y - 340) < 40:
+            # Clicked the "Upgrade City Hall" GO row (y=340), NOT the unrelated Gather row (y=220)!
+            state["screen"] = "city_ring_ch"
+        elif s == "city_ring_ch" and abs(x - (icx + 95)) < 40 and abs(y - icy) < 40:
+            state["screen"] = "modal_ch_prereq"
+        elif s == "modal_ch_prereq" and abs(x - 940) < 50 and abs(y - 260) < 40:
+            state["screen"] = "city_ring_wall"
+        elif s == "city_ring_wall" and abs(x - 640) < 50 and abs(y - 500) < 40:
+            state["screen"] = "modal_wall_ready"
+        elif s == "modal_wall_ready" and abs(x - 860) < 50 and abs(y - 560) < 40:
+            state["screen"] = "city_upgrading"
 
-    driver = _ScriptedDriver(on_tap=on_tap)
-    bot = RoKTaskBot(driver=driver, config=RoKConfig(upgrade_attempts=2))
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(driver=driver, config=RoKConfig(upgrade_attempts=1))
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
-    monkeypatch.setattr(bot, "_ensure_home_city", lambda: True)
     monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
 
     def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
-        if state["screen"] == "free_btn":
-            return [_make_item("Free", 650, 400)]
-        if state["screen"] == "panel_prereq_missing":
+        s = state["screen"]
+        if s == "quests_main":
             return [
-                _make_item("Academy Lv.10", 800, 260),
-                _make_item("Go", 940, 260),
+                _make_item("Gather 50,000 Food", 400, 220),
+                _make_item("GO", 940, 220),
+                _make_item("Upgrade City Hall to Lv.12", 400, 340),
+                _make_item("GO", 940, 340),
+            ]
+        if s == "modal_ch_prereq":
+            # Contains "Building Requirements" — MUST NOT falsely match busy!
+            return [
+                _make_item("Building Requirements", 640, 180),
+                _make_item("Wall Lv.11", 760, 260),
+                _make_item("GO", 940, 260),
                 _make_item("Upgrade", 860, 560),
             ]
-        if state["screen"] == "panel_prereq_ready":
-            return [_make_item("Upgrade", 860, 560)]
+        if s == "city_ring_wall":
+            return [_make_item("Upgrade", 640, 500)]
+        if s == "modal_wall_ready":
+            return [
+                _make_item("Building Power +500", 640, 220),
+                _make_item("Upgrade", 860, 560),
+            ]
         return []
 
     monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
 
     upgraded = bot.task_upgrade_building()
     assert upgraded is True
-    assert (650, 400) in driver.taps
-    assert (940, 260) in driver.taps
+    assert state["screen"] == "city_upgrading"
+    # Verify it picked the building quest GO (y=340) instead of Gather GO (y=220)
+    assert (940, 340) in driver.taps
+    assert (940, 220) not in driver.taps
     assert (860, 560) in driver.taps
-    assert driver.taps.index((940, 260)) < driver.taps.index((860, 560))
 
 
 def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:
-    driver = _ScriptedDriver()
+    modal_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    driver = _ScriptedDriver(frame_fn=lambda: modal_frame)
     bot = RoKTaskBot(driver=driver, config=RoKConfig(upgrade_attempts=1))
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
     monkeypatch.setattr(bot, "_ensure_home_city", lambda: True)
@@ -314,6 +354,33 @@ def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:
     assert bot.task_upgrade_building() is False
     assert (860, 560) not in driver.taps
     assert dismissed["count"] >= 1
+
+
+def test_run_logs_honest_warning_when_no_task_actually_succeeded(monkeypatch) -> None:
+    logs: list[tuple[str, str]] = []
+    driver = _ScriptedDriver()
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            enable_tutorial=False,
+            enable_quests=False,
+            enable_alliance_help=False,
+            enable_upgrade=True,
+            upgrade_attempts=1,
+            enable_gather=False,
+            enable_barbarians=False,
+            loop_forever=False,
+        ),
+        callbacks=RoKCallbacks(on_log=lambda lvl, msg: logs.append((lvl, msg))),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_ensure_home_city", lambda: True)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(bot, "_ocr_items", lambda _f, roi_1280=None, min_conf=0.42: [])
+
+    bot.run(max_cycles=1)
+    assert any(lvl == "WARN" and "未产生实际成功操作" in msg for lvl, msg in logs)
+    assert not any(lvl == "SUCCESS" and "执行完成" in msg for lvl, msg in logs)
 
 
 def test_gather_resource_full_flow_with_spaced_ocr(monkeypatch) -> None:

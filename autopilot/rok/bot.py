@@ -982,14 +982,97 @@ class RoKTaskBot:
 
         return dispatched
 
+    def _open_selected_building_upgrade_modal(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        """When a building is selected in Home City (circular ring visible), tap its Upgrade icon to open the modal."""
+        # 1. Floating 'Upgrade / 升级' label under the circular up-arrow button
+        ring_items = self._filter_items_in_roi(frame, items, roi_1280=(180, 220, 920, 460))
+        upg_ring = self._find_regex_in_items(ring_items, r"(?:升级|\bUpgrade\b)")
+        if upg_ring is not None and upg_ring.center is not None:
+            self._emit_frame(frame, [upg_ring])
+            self.driver.tap(upg_ring.center[0], upg_ring.center[1], jitter=4)
+            self._log("INFO", f"[建筑升级] 点击建筑环形菜单【{upg_ring.text}】，正在打开升级面板...")
+            self._sleep(1.2)
+            return True
+
+        # 2. Pure icon fallback: locate Info (i) circle -> Upgrade arrow circle sits ~95px to its right
+        info_hit = self._match_templates(
+            frame,
+            ("building_info_button.png", "building_info_button_2.png"),
+            threshold=0.72,
+            roi_1280=(180, 200, 920, 480),
+        )
+        if info_hit is not None and info_hit.center is not None:
+            h, w = frame.shape[:2]
+            dx = int(round(95 * w / float(REF_W)))
+            tx = min(w - 10, info_hit.center[0] + dx)
+            ty = info_hit.center[1]
+            self._emit_frame(frame, [info_hit])
+            self.driver.tap(tx, ty, jitter=4)
+            self._log("INFO", f"[建筑升级] 检测到建筑信息图标，点击右侧环形升级图标 ({tx}, {ty}) 打开升级面板...")
+            self._sleep(1.2)
+            return True
+
+        return False
+
+    def _is_upgrade_modal_open(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        """Determine whether the full-screen Building Upgrade modal (not just the city ring) is open."""
+        state, _ = self.detect_gui_state(frame)
+        if state == "WINDOW":
+            return True
+        if self._match_templates(
+            frame, ("upgrade_button.png", "go_btn.png", "speed_up_button.png"), threshold=0.74
+        ) is not None:
+            return True
+        # Modal-specific cues (requirements header, prerequisite GO button on right, or bottom Upgrade button)
+        if self._find_regex_in_items(
+            items,
+            r"Requirements?|Power\s*\+|前置|升级条件|建筑升级|立即完成|Instant\s*Upgrade|Upgrade\s+to\s+Lv",
+        ) is not None:
+            return True
+        return False
+
+    def _find_quest_building_go(self, frame: np.ndarray, items: list[MatchResult]) -> Optional[MatchResult]:
+        """Inside Quests -> Main tab, prefer a GO button on a row mentioning Upgrade/Build/City Hall."""
+        go_candidates = [
+            it
+            for it in self._filter_items_in_roi(frame, items, roi_1280=(740, 120, 440, 520))
+            if self._find_regex_in_items([it], r"(?:前往|\bGo\b)") is not None
+        ]
+        # Also try cyan GO template if OCR missed tiny 'GO'
+        if not go_candidates:
+            tpl_go = self._match_templates(
+                frame, ("go_btn.png",), threshold=0.74, roi_1280=(740, 120, 440, 520)
+            )
+            if tpl_go is not None:
+                return tpl_go
+            return None
+
+        # Match GO button vertically aligned with a building/upgrade quest description
+        h = frame.shape[0]
+        row_tol = max(35, int(round(60 * h / float(REF_H))))
+        desc_items = self._filter_items_in_roi(frame, items, roi_1280=(180, 120, 620, 520))
+        for desc in desc_items:
+            if desc.center is None:
+                continue
+            if self._find_regex_in_items(
+                [desc],
+                r"Upgrade|Build|City\s*Hall|Wall|Academy|Hospital|Tavern|Farm|Lumber|Quarry|Goldmine|Level|Lv\.?|升级|建造|市政厅|城墙|学院",
+            ):
+                for go_it in go_candidates:
+                    if go_it.center is not None and abs(go_it.center[1] - desc.center[1]) <= row_tol:
+                        return go_it
+
+        # Fallback: topmost GO button (usually Main Quest at the top of Quests tab)
+        go_candidates.sort(key=lambda it: it.center[1] if it.center else 9999)
+        return go_candidates[0]
+
     def task_upgrade_building(self) -> bool:
-        """Smart prerequisite-aware building upgrade: Free -> Go(Prerequisite) -> Busy Skip -> Upgrade."""
+        """Smart prerequisite-aware building upgrade handling City Ring -> Upgrade Modal -> Verification."""
         self._set_task("自动建筑升级")
-        self._log("INFO", ">>> 开始任务：自动建筑升级（含前置条件智能跳转）")
-        self._ensure_home_city()
+        self._log("INFO", ">>> 开始任务：自动建筑升级（含环形菜单打开、前置跳转与结果校验）")
 
         upgraded_any = False
-        for _ in range(max(1, self.config.upgrade_attempts)):
+        for attempt in range(max(1, self.config.upgrade_attempts)):
             self._check_control()
             frame = self._capture()
             items = self._ocr_items(frame)
@@ -1003,71 +1086,138 @@ class RoKTaskBot:
                 self._sleep(1.0)
                 continue
 
-            # 2. If Upgrade panel isn't open yet, check left Quest shortcut (45, 170) to jump to next building
-            if self._find_regex_in_items(items, r"(?:升级|\bUpgrade\b)") is None:
-                self._tap_ref(*POS_QUEST_ICON, wait_after=1.1)
-                go_q = self._find_and_tap_button(
-                    ocr_pattern=r"(?:前往|\bGo\b)",
-                    roi_1280=(700, 140, 480, 480),
-                    timeout=2.0,
-                    wait_after=1.4,
-                    label="任务前往",
-                )
-                if go_q is None:
+            # 2. If neither Upgrade modal nor building ring is open, navigate via Quests -> Main Quest -> GO
+            if not self._is_upgrade_modal_open(frame, items) and not self._open_selected_building_upgrade_modal(
+                frame, items
+            ):
+                self._ensure_home_city()
+                self._log("INFO", f"[建筑升级 第{attempt + 1}次] 打开左侧任务面板寻找待升级建筑...")
+                self._tap_ref(*POS_QUEST_ICON, wait_after=1.3)
+                self._tap_ref(*POS_QUEST_TAB_MAIN, wait_after=0.8)
+
+                q_frame = self._capture()
+                q_items = self._ocr_items(q_frame, roi_1280=(160, 100, 1040, 560))
+                self._check_safety_guards(q_frame, q_items)
+                go_q = self._find_quest_building_go(q_frame, q_items)
+                if go_q is None or go_q.center is None:
+                    seen = [self._normalize_ocr_text(it.text) for it in q_items if it.text.strip()][:8]
+                    self._log(
+                        "WARN",
+                        "[建筑升级] 主线任务页未找到【前往/GO】按钮，未能定位建筑"
+                        + (f"（当前识别文字: {', '.join(seen)}）" if seen else "。"),
+                    )
                     self._dismiss_popups_safely(2)
                     break
 
-            # 3. Inspect opened building / upgrade panel with prerequisite intelligence
-            for _depth in range(4):
+                self._emit_frame(q_frame, [go_q])
+                self.driver.tap(go_q.center[0], go_q.center[1], jitter=4)
+                self._log("INFO", f"[建筑升级] 点击任务【前往/GO】({go_q.center[0]}, {go_q.center[1]})，正在定位建筑...")
+                self._sleep(1.6)
+
+            # 3. Traverse building selection ring -> upgrade modal -> prerequisite chain (up to 6 hops)
+            for _depth in range(6):
                 frame2 = self._capture()
                 items2 = self._ocr_items(frame2)
                 self._check_safety_guards(frame2, items2)
 
-                # Priority A: Free completion
+                # Priority A: Free completion anywhere
                 f_hit = self._find_regex_in_items(items2, r"免费|\bFree\b")
                 if f_hit is not None and f_hit.center is not None:
                     self.driver.tap(f_hit.center[0], f_hit.center[1], jitter=4)
-                    self._log("SUCCESS", "[建筑升级] 点击【免费/Free】完成前置建造！")
+                    self._log("SUCCESS", "[建筑升级] 点击【免费/Free】完成建造！")
                     self._sleep(1.0)
                     continue
 
-                # Priority B: Missing prerequisite ("前往 / Go") -> jump to prerequisite building!
-                prereq_items = self._filter_items_in_roi(frame2, items2, roi_1280=(700, 150, 500, 420))
-                go_hit = self._find_regex_in_items(prereq_items, r"(?:前往|\bGo\b)")
+                # If we just landed on a building in the city (circular ring, modal NOT open yet),
+                # tap the circular Upgrade button first to open the Upgrade modal!
+                if not self._is_upgrade_modal_open(frame2, items2):
+                    if self._open_selected_building_upgrade_modal(frame2, items2):
+                        continue
+                    seen2 = [self._normalize_ocr_text(it.text) for it in items2 if it.text.strip()][:8]
+                    self._log(
+                        "WARN",
+                        "[建筑升级] 跳转建筑后未找到环形【升级/Upgrade】图标，无法打开升级面板"
+                        + (f"（当前画面文字: {', '.join(seen2)}）" if seen2 else "。"),
+                    )
+                    break
+
+                # --- Inside Upgrade Modal ---
+                # Priority B: Missing prerequisite ("前往 / GO") -> jump to prerequisite building!
+                go_hit = self._match_templates(
+                    frame2, ("go_btn.png",), threshold=0.74, roi_1280=(680, 140, 520, 440)
+                )
+                if go_hit is None:
+                    prereq_items = self._filter_items_in_roi(frame2, items2, roi_1280=(680, 140, 520, 440))
+                    go_hit = self._find_regex_in_items(prereq_items, r"(?:前往|\bGo\b)")
                 if go_hit is not None and go_hit.center is not None:
                     self._emit_frame(frame2, [go_hit])
                     self.driver.tap(go_hit.center[0], go_hit.center[1], jitter=4)
-                    self._log("INFO", "[建筑升级] 检测到前置建筑未达标，点击【前往/Go】跳转前置建筑...")
-                    self._sleep(1.4)
+                    self._log("INFO", "[建筑升级] 检测到前置建筑未达标，点击【前往/GO】跳转前置建筑...")
+                    self._sleep(1.6)
                     continue
 
-                # Priority C: Prerequisite currently upgrading / builder queue full / insufficient resources -> gracefully skip!
-                busy_items = self._filter_items_in_roi(frame2, items2, roi_1280=(480, 150, 740, 520))
-                busy_hit = self._find_regex_in_items(
+                # Priority C: Truly busy / blocked (NOTE: NEVER match generic word 'Building'!)
+                busy_tpl = self._match_templates(
+                    frame2, ("speed_up_button.png",), threshold=0.74, roi_1280=(480, 150, 740, 520)
+                )
+                busy_items = self._filter_items_in_roi(frame2, items2, roi_1280=(420, 140, 800, 540))
+                busy_hit = busy_tpl or self._find_regex_in_items(
                     busy_items,
-                    r"升级中|建造中|队列已满|资源不足|加速|Speed\s*Up|Upgrading|Building|Queue\s*Full|Insufficient",
+                    r"升级中|建造中|队列已满|资源不足|加速|Speed\s*Up|Upgrading|Queue\s*Full|"
+                    r"Insufficient\s*Resource|Not\s*Enough|Builder.*Busy|2nd\s*Builder|第二建造队列",
                 )
                 if busy_hit is not None:
                     self._log(
-                        "INFO",
-                        f"[建筑升级] 检测到【{busy_hit.text}】（前置升级中或队列忙碌），关闭弹窗等待，不卡死。",
+                        "WARN",
+                        f"[建筑升级] 检测到【{busy_hit.text or busy_hit.label}】（建筑升级中/队列已满/资源不足），关闭弹窗跳过。",
                     )
                     self._dismiss_popups_safely(2)
                     return upgraded_any
 
-                # Priority D: All prerequisites met -> click Upgrade!
-                upg_items = self._filter_items_in_roi(frame2, items2, roi_1280=(260, 340, 880, 360))
-                upg_hit = self._find_regex_in_items(upg_items, r"(?:升级|\bUpgrade\b)")
+                # Priority D: All prerequisites met -> click the Upgrade button in the lower modal area!
+                upg_hit = self._match_templates(
+                    frame2, ("upgrade_button.png",), threshold=0.72, roi_1280=(320, 420, 840, 260)
+                )
+                if upg_hit is None:
+                    upg_items = self._filter_items_in_roi(frame2, items2, roi_1280=(320, 420, 840, 260))
+                    upg_hit = self._find_regex_in_items(upg_items, r"(?:升级|\bUpgrade\b)")
                 if upg_hit is not None and upg_hit.center is not None:
                     self._emit_frame(frame2, [upg_hit])
                     self.driver.tap(upg_hit.center[0], upg_hit.center[1], jitter=4)
-                    self._log("SUCCESS", "[建筑升级] 所有前置满足，已点击【升级/Upgrade】！")
+                    self._log("INFO", f"[建筑升级] 已点击面板内【升级/Upgrade】({upg_hit.center[0]}, {upg_hit.center[1]})，正在校验结果...")
+                    self._sleep(1.3)
+
+                    # Verify upgrade actually started (check if queue-full/resource-shortage modal popped up)
+                    after_frame = self._capture()
+                    after_items = self._ocr_items(after_frame, roi_1280=(220, 100, 860, 540))
+                    self._check_safety_guards(after_frame, after_items)
+                    blocked = self._find_regex_in_items(
+                        after_items,
+                        r"队列已满|资源不足|招募|第二建造|Queue\s*Full|2nd\s*Builder|Recruit|Insufficient|Not\s*Enough|Buy\s*Now",
+                    )
+                    if blocked is not None:
+                        self._log(
+                            "WARN",
+                            f"[建筑升级] 点击升级后弹出【{blocked.text}】（队列忙碌或资源不足），本次未能开始升级。",
+                        )
+                        self._dismiss_popups_safely(3)
+                        return upgraded_any
+
                     upgraded_any = True
-                    self._sleep(1.2)
+                    self._log("SUCCESS", "[建筑升级] 校验通过，已成功启动建筑升级！")
                     break
+
+                seen_modal = [self._normalize_ocr_text(it.text) for it in items2 if it.text.strip()][:8]
+                self._log(
+                    "WARN",
+                    "[建筑升级] 升级面板内未找到可点击的【升级/Upgrade】按钮"
+                    + (f"（识别文字: {', '.join(seen_modal)}）" if seen_modal else "。"),
+                )
                 break
 
         self._dismiss_popups_safely(2)
+        if not upgraded_any:
+            self._log("WARN", "[建筑升级] 本轮未成功启动任何建筑升级（请核对上方日志原因）。")
         return upgraded_any
 
     def task_claim_quests(self) -> int:
@@ -1146,23 +1296,49 @@ class RoKTaskBot:
                 self.cycles_completed += 1
                 self._log("INFO", f"========== 开始第 {self.cycles_completed} 轮任务循环 ==========")
 
+                summary_parts: list[str] = []
+                any_action_succeeded = False
+
                 if self.config.enable_tutorial:
                     self.task_tutorial()
+                    summary_parts.append("新手教程: 已巡检")
+                    any_action_succeeded = True
                 if self.config.enable_quests:
-                    self.task_claim_quests()
+                    claimed = self.task_claim_quests()
+                    summary_parts.append(f"任务领取: {claimed}项")
+                    if claimed > 0:
+                        any_action_succeeded = True
                 if self.config.enable_alliance_help:
                     self.task_alliance_help()
+                    summary_parts.append("联盟帮助: 已执行")
+                    any_action_succeeded = True
                 if self.config.enable_upgrade:
-                    self.task_upgrade_building()
+                    upgraded = self.task_upgrade_building()
+                    summary_parts.append("建筑升级: 已启动" if upgraded else "建筑升级: 未启动")
+                    if upgraded:
+                        any_action_succeeded = True
                 if self.config.enable_gather:
-                    self.task_gather_resource()
+                    g_cnt = self.task_gather_resource()
+                    summary_parts.append(f"野外采集: 派出{g_cnt}队")
+                    if g_cnt > 0:
+                        any_action_succeeded = True
                 if self.config.enable_barbarians:
-                    self.task_attack_barbarians()
+                    b_cnt = self.task_attack_barbarians()
+                    summary_parts.append(f"打野蛮人: 派出{b_cnt}队")
+                    if b_cnt > 0:
+                        any_action_succeeded = True
 
-                self._log("SUCCESS", f"第 {self.cycles_completed} 轮全部勾选任务已完成！")
+                summary_str = " | ".join(summary_parts) if summary_parts else "无勾选任务"
+                if any_action_succeeded:
+                    self._log("SUCCESS", f"第 {self.cycles_completed} 轮执行完成（{summary_str}）")
+                else:
+                    self._log(
+                        "WARN",
+                        f"第 {self.cycles_completed} 轮巡检结束，但未产生实际成功操作（{summary_str}），请查看上方日志定位原因。",
+                    )
 
                 if not self.config.loop_forever or (max_cycles > 0 and self.cycles_completed >= max_cycles):
-                    self._set_task("已完成")
+                    self._set_task("已完成" if any_action_succeeded else "本轮未执行成功（见日志）")
                     self._emit_state("finished")
                     return True
 
