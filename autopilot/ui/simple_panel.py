@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -25,11 +26,12 @@ from autopilot.rok.bot import RoKConfig
 
 
 class SimpleModePanel(QWidget):
-    """Ultra-simple 3-step RoK Task Center: Connect MuMu -> Check Tasks (Zero Screenshots) -> Start."""
+    """Ultra-simple 3-step RoK Task Center: Connect MuMu -> Check Tasks -> Start."""
 
     request_quick_connect_mumu = Signal()
     request_manual_adb = Signal()
     request_connect_demo = Signal()
+    request_pick_upgrade_building = Signal()
     request_start_stop_rok = Signal(object)  # RoKConfig (or None when stopping)
     request_pause = Signal()
 
@@ -52,6 +54,8 @@ class SimpleModePanel(QWidget):
         self.base_dir = base_dir
         self._running = False
         self._recording = False
+        self._upgrade_building_pos: Optional[tuple[int, int]] = None
+        self._user_cfg_path = self.base_dir / "workflows" / "rok_user_config.json"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -74,6 +78,7 @@ class SimpleModePanel(QWidget):
         layout.addWidget(self._build_optional_recorder_card())
 
         outer.addWidget(self._build_step3_footer())
+        self._load_user_config()
         self.refresh_recorded_tasks()
 
     # =========================================================================
@@ -199,7 +204,19 @@ class SimpleModePanel(QWidget):
         self._cb_upgrade.setChecked(True)
         self._cb_upgrade.setStyleSheet("font-weight: 700; color: #F8FAFC; border: none;")
         u_lay.addWidget(self._cb_upgrade)
-        u_desc = QLabel("免费优先完成；前置不足自动点「前往」升前置；升级中/队列满自动跳过等待。")
+
+        u_pick_row = QHBoxLayout()
+        u_pick_row.setSpacing(6)
+        self._btn_pick_building = QPushButton("指定目标建筑（点一下画面）")
+        self._btn_pick_building.setToolTip("在右侧游戏主城画面上点一下你的市政厅（或其他想升级的建筑），软件会永久记住，不再打开任务界面")
+        self._btn_pick_building.clicked.connect(lambda: self.request_pick_upgrade_building.emit())
+        self._building_pos_lbl = QLabel("未指定")
+        self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
+        u_pick_row.addWidget(self._btn_pick_building, 1)
+        u_pick_row.addWidget(self._building_pos_lbl)
+        u_lay.addLayout(u_pick_row)
+
+        u_desc = QLabel("直达所选建筑（不碰任务界面）；缺前置自动点「GO/前往」升前置；升级中/队列满自动跳过。")
         u_desc.setWordWrap(True)
         u_desc.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
         u_lay.addWidget(u_desc)
@@ -341,11 +358,49 @@ class SimpleModePanel(QWidget):
             barbarian_rounds=int(self._barb_rounds_spin.value()),
             enable_upgrade=self._cb_upgrade.isChecked(),
             upgrade_attempts=2,
+            upgrade_building_pos=self._upgrade_building_pos,
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
             loop_forever=self._cb_loop.isChecked(),
             break_minutes=float(self._break_spin.value()),
         )
+
+    def set_upgrade_building_pos(self, pos: Optional[tuple[int, int]], persist: bool = True) -> None:
+        self._upgrade_building_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
+        if self._upgrade_building_pos is not None:
+            bx, by = self._upgrade_building_pos
+            self._building_pos_lbl.setText(f"✓ ({bx}, {by})")
+            self._building_pos_lbl.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700; border: none;")
+            self._btn_pick_building.setText("重新指定主建筑")
+        else:
+            self._building_pos_lbl.setText("未指定")
+            self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
+            self._btn_pick_building.setText("指定目标建筑（点一下画面）")
+        if persist:
+            self._save_user_config()
+
+    def _load_user_config(self) -> None:
+        if not self._user_cfg_path.is_file():
+            return
+        try:
+            data = json.loads(self._user_cfg_path.read_text(encoding="utf-8"))
+            pos = data.get("upgrade_building_pos")
+            if isinstance(pos, list) and len(pos) == 2:
+                self.set_upgrade_building_pos((int(pos[0]), int(pos[1])), persist=False)
+        except Exception:
+            pass
+
+    def _save_user_config(self) -> None:
+        try:
+            self._user_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "upgrade_building_pos": list(self._upgrade_building_pos)
+                if self._upgrade_building_pos is not None
+                else None
+            }
+            self._user_cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def _on_start_stop_clicked(self) -> None:
         if self._running:

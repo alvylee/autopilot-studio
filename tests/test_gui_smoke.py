@@ -31,7 +31,16 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert win._canvas.current_frame() is not None
     assert not win._right_panel_container.isVisible()
 
-    # Verify RoKConfig builder reflects checkboxes and spinboxes accurately
+    # Pick target upgrade building (960x540 center (480, 270) -> 1280x720 (640, 360))
+    win._start_pick_upgrade_building()
+    app.processEvents()
+    assert win._pending_pick_upgrade_building is True
+    assert win._canvas.mode == "pick_point"
+    win._on_canvas_point_picked(480, 270, "#ffffff")
+    assert win._pending_pick_upgrade_building is False
+    assert win._canvas.mode == "browse"
+
+    # Verify RoKConfig builder reflects checkboxes, spinboxes, and pinned building accurately
     win._simple_panel._cb_barb.setChecked(True)
     win._simple_panel._barb_rounds_spin.setValue(4)
     win._simple_panel._gather_res_cb.setCurrentIndex(2)  # wood
@@ -43,8 +52,11 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert cfg.enable_barbarians is True
     assert cfg.barbarian_rounds == 4
     assert cfg.enable_upgrade is True
+    assert cfg.upgrade_building_pos == (640, 360)
     assert cfg.enable_quests is True
     assert cfg.enable_alliance_help is True
+    # Clean up test-created user config file
+    (PROJECT_ROOT / "workflows" / "rok_user_config.json").unlink(missing_ok=True)
 
     # Smoke-test demonstration recording mode start -> record tap -> undo -> cancel
     win._start_demonstration_recording()

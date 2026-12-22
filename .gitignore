@@ -6,3 +6,4 @@ build/
 dist/
 *.spec
 *.log
+workflows/rok_user_config.json

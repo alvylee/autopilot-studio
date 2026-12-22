@@ -82,6 +82,7 @@ class MainWindow(QMainWindow):
         self._is_simple_ui: bool = True
         self._pending_guided_slot: Optional[tuple[str, str]] = None  # (slot_id, rel_path)
         self._pending_teach_button: bool = False
+        self._pending_pick_upgrade_building: bool = False
         self._recorder = SmartActionRecorder(base_dir=base_dir)
         self._is_recording: bool = False
 
@@ -240,6 +241,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.request_quick_connect_mumu.connect(self._quick_connect_mumu)
         self._simple_panel.request_manual_adb.connect(self._manual_connect_adb_dialog)
         self._simple_panel.request_connect_demo.connect(self._quick_connect_demo)
+        self._simple_panel.request_pick_upgrade_building.connect(self._start_pick_upgrade_building)
         self._simple_panel.request_module_toggle.connect(self._toggle_scene_category)
         self._simple_panel.request_world_target_changed.connect(self._apply_world_target)
         self._simple_panel.request_guided_crop.connect(self._start_guided_crop)
@@ -690,9 +692,24 @@ class MainWindow(QMainWindow):
         self._guide_banner.setVisible(True)
         self._set_canvas_mode("crop_template")
 
+    def _start_pick_upgrade_building(self) -> None:
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.information(self, "请先连接模拟器", "请先点击【一键连接 MuMu 模拟器】，主城画面出现后再点选目标建筑。")
+            return
+        self._refresh_screen_once()
+        self._pending_guided_slot = None
+        self._pending_teach_button = False
+        self._pending_pick_upgrade_building = True
+        self._guide_banner_lbl.setText(
+            "🎯 请在下方游戏主城画面上，直接点击你的【市政厅】（或想升级的建筑），软件会永久记住该位置！"
+        )
+        self._guide_banner.setVisible(True)
+        self._set_canvas_mode("pick_point")
+
     def _cancel_guided_crop(self) -> None:
         self._pending_guided_slot = None
         self._pending_teach_button = False
+        self._pending_pick_upgrade_building = False
         self._guide_banner.setVisible(False)
         self._set_canvas_mode("browse")
 
@@ -1126,6 +1143,28 @@ class MainWindow(QMainWindow):
             self._append_log("ERROR", f"点击失败: {exc}")
 
     def _on_canvas_point_picked(self, x: int, y: int, hex_col: str) -> None:
+        if self._pending_pick_upgrade_building:
+            self._pending_pick_upgrade_building = False
+            self._guide_banner.setVisible(False)
+            frame = self._canvas.current_frame()
+            if frame is not None and frame.shape[1] > 0 and frame.shape[0] > 0:
+                h, w = frame.shape[:2]
+                ref_x = int(round(x * 1280.0 / float(w)))
+                ref_y = int(round(y * 720.0 / float(h)))
+            else:
+                ref_x, ref_y = x, y
+            self._simple_panel.set_upgrade_building_pos((ref_x, ref_y))
+            self._canvas.set_matches(
+                [MatchResult(found=True, rect=Rect(max(0, x - 35), max(0, y - 35), 70, 70), confidence=1.0, label="目标建筑 ✓")]
+            )
+            self._simple_panel.set_live_hint(
+                f"✓ 已指定目标建筑 ({ref_x}, {ref_y})！升级时将直接点击该建筑，不再进入任务界面。",
+                color="#34D399",
+            )
+            self._append_log("SUCCESS", f"已指定并保存目标升级建筑坐标: ({ref_x}, {ref_y})（1280x720 基准）。")
+            self._set_canvas_mode("browse")
+            return
+
         if not self._is_scene_mode():
             self._step_editor.apply_picked_point(x, y)
         self._append_log("INFO", f"已拾取坐标 ({x}, {y}) 颜色 {hex_col}")

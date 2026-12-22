@@ -84,6 +84,7 @@ class RoKConfig:
 
     enable_upgrade: bool = True
     upgrade_attempts: int = 2
+    upgrade_building_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord picked by user (e.g. City Hall)
 
     enable_quests: bool = True
     enable_alliance_help: bool = True
@@ -1067,9 +1068,9 @@ class RoKTaskBot:
         return go_candidates[0]
 
     def task_upgrade_building(self) -> bool:
-        """Smart prerequisite-aware building upgrade handling City Ring -> Upgrade Modal -> Verification."""
+        """Smart prerequisite-aware building upgrade using user-pinned building position (never opens Quests)."""
         self._set_task("自动建筑升级")
-        self._log("INFO", ">>> 开始任务：自动建筑升级（含环形菜单打开、前置跳转与结果校验）")
+        self._log("INFO", ">>> 开始任务：自动建筑升级（直达目标建筑 + 环形菜单 + 前置智能跳转）")
 
         upgraded_any = False
         for attempt in range(max(1, self.config.upgrade_attempts)):
@@ -1086,33 +1087,30 @@ class RoKTaskBot:
                 self._sleep(1.0)
                 continue
 
-            # 2. If neither Upgrade modal nor building ring is open, navigate via Quests -> Main Quest -> GO
+            # 2. If neither Upgrade modal nor building ring is open, tap the user-pinned building directly!
             if not self._is_upgrade_modal_open(frame, items) and not self._open_selected_building_upgrade_modal(
                 frame, items
             ):
-                self._ensure_home_city()
-                self._log("INFO", f"[建筑升级 第{attempt + 1}次] 打开左侧任务面板寻找待升级建筑...")
-                self._tap_ref(*POS_QUEST_ICON, wait_after=1.3)
-                self._tap_ref(*POS_QUEST_TAB_MAIN, wait_after=0.8)
-
-                q_frame = self._capture()
-                q_items = self._ocr_items(q_frame, roi_1280=(160, 100, 1040, 560))
-                self._check_safety_guards(q_frame, q_items)
-                go_q = self._find_quest_building_go(q_frame, q_items)
-                if go_q is None or go_q.center is None:
-                    seen = [self._normalize_ocr_text(it.text) for it in q_items if it.text.strip()][:8]
+                if not self.config.upgrade_building_pos:
                     self._log(
                         "WARN",
-                        "[建筑升级] 主线任务页未找到【前往/GO】按钮，未能定位建筑"
-                        + (f"（当前识别文字: {', '.join(seen)}）" if seen else "。"),
+                        "[建筑升级] 尚未指定目标建筑！请先在左侧点击【指定目标建筑】，并在右侧游戏画面上点一下你的市政厅（只需点一次，以后自动记住）。",
                     )
-                    self._dismiss_popups_safely(2)
                     break
 
-                self._emit_frame(q_frame, [go_q])
-                self.driver.tap(go_q.center[0], go_q.center[1], jitter=4)
-                self._log("INFO", f"[建筑升级] 点击任务【前往/GO】({go_q.center[0]}, {go_q.center[1]})，正在定位建筑...")
-                self._sleep(1.6)
+                self._ensure_home_city()
+                bx, by = self.config.upgrade_building_pos
+                self._log("INFO", f"[建筑升级 第{attempt + 1}次] 直接点击已指定的目标建筑 ({bx}, {by})...")
+                self._tap_ref(bx, by, wait_after=1.1, jitter=4)
+
+                # If a floating resource/troop bubble absorbed the 1st tap, tap once more to select the building
+                chk_frame = self._capture()
+                chk_items = self._ocr_items(chk_frame)
+                if not self._is_upgrade_modal_open(chk_frame, chk_items) and not self._open_selected_building_upgrade_modal(
+                    chk_frame, chk_items
+                ):
+                    self._log("INFO", "[建筑升级] 首次点击未弹出环形菜单（可能先收了气泡），再点一次目标建筑...")
+                    self._tap_ref(bx, by, wait_after=1.1, jitter=3)
 
             # 3. Traverse building selection ring -> upgrade modal -> prerequisite chain (up to 6 hops)
             for _depth in range(6):

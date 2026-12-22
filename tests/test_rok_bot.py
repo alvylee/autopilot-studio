@@ -250,7 +250,7 @@ def test_safety_guard_exit_game_clicks_cancel(monkeypatch) -> None:
 
 
 def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
-    """Full RoK flow: Quest building GO -> City Ring (info icon) -> Modal ('Building Requirements') -> Prereq GO -> Ring -> Modal Upgrade."""
+    """Direct pinned building flow (never opens Quests): Pin tap -> City Ring -> Modal ('Building Requirements') -> Prereq GO -> Ring -> Modal Upgrade."""
     state = {"screen": "city_idle"}
     city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
     _paste_tpl(city_frame, "map_button_0.png", 20, 620)
@@ -264,16 +264,13 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
     def make_frame() -> np.ndarray:
         if state["screen"] == "city_ring_ch":
             return ring_info_frame
-        if state["screen"] in ("quests_main", "modal_ch_prereq", "modal_wall_ready"):
+        if state["screen"] in ("modal_ch_prereq", "modal_wall_ready"):
             return modal_frame
         return city_frame
 
     def on_tap(x: int, y: int) -> None:
         s = state["screen"]
-        if s == "city_idle" and x < 100 and y < 220:
-            state["screen"] = "quests_main"
-        elif s == "quests_main" and abs(x - 940) < 50 and abs(y - 340) < 40:
-            # Clicked the "Upgrade City Hall" GO row (y=340), NOT the unrelated Gather row (y=220)!
+        if s == "city_idle" and abs(x - 640) < 30 and abs(y - 340) < 30:
             state["screen"] = "city_ring_ch"
         elif s == "city_ring_ch" and abs(x - (icx + 95)) < 40 and abs(y - icy) < 40:
             state["screen"] = "modal_ch_prereq"
@@ -285,19 +282,15 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
             state["screen"] = "city_upgrading"
 
     driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
-    bot = RoKTaskBot(driver=driver, config=RoKConfig(upgrade_attempts=1))
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(upgrade_attempts=1, upgrade_building_pos=(640, 340)),
+    )
     monkeypatch.setattr(bot, "_sleep", lambda _s: None)
     monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
 
     def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
         s = state["screen"]
-        if s == "quests_main":
-            return [
-                _make_item("Gather 50,000 Food", 400, 220),
-                _make_item("GO", 940, 220),
-                _make_item("Upgrade City Hall to Lv.12", 400, 340),
-                _make_item("GO", 940, 340),
-            ]
         if s == "modal_ch_prereq":
             # Contains "Building Requirements" — MUST NOT falsely match busy!
             return [
@@ -320,9 +313,9 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
     upgraded = bot.task_upgrade_building()
     assert upgraded is True
     assert state["screen"] == "city_upgrading"
-    # Verify it picked the building quest GO (y=340) instead of Gather GO (y=220)
-    assert (940, 340) in driver.taps
-    assert (940, 220) not in driver.taps
+    # Verify it tapped pinned City Hall (640, 340) and NEVER touched Quests icon (45, 170)!
+    assert (640, 340) in driver.taps
+    assert all(not (tx < 100 and 120 <= ty <= 220) for tx, ty in driver.taps)
     assert (860, 560) in driver.taps
 
 
