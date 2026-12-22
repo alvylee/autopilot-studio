@@ -154,6 +154,12 @@ class SimpleModePanel(QWidget):
         note.setStyleSheet("color: #047857; font-size: 12px; font-weight: 600; border: none; background: transparent;")
         vbox.addWidget(note)
 
+        self._cb_profile_sync = QCheckBox("启动时识别执政官档案（首次建档自动扫描建筑）")
+        self._cb_profile_sync.setChecked(True)
+        self._cb_profile_sync.setStyleSheet("font-weight: 700; color: #0F172A;")
+        self._cb_profile_sync.stateChanged.connect(lambda _s: self._save_user_config())
+        vbox.addWidget(self._cb_profile_sync)
+
         # 1. Gather Resource
         g_box, g_lay = self._make_task_row_box()
         self._cb_gather = QCheckBox("自动野外采集资源")
@@ -502,6 +508,7 @@ class SimpleModePanel(QWidget):
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
             enable_alliance_request=self._cb_alliance_request.isChecked(),
+            enable_profile_sync=self._cb_profile_sync.isChecked(),
             loop_forever=self._cb_loop.isChecked(),
             break_minutes=float(self._break_spin.value()),
         )
@@ -652,6 +659,10 @@ class SimpleModePanel(QWidget):
                 self._gather_max_march_spin.blockSignals(True)
                 self._gather_max_march_spin.setValue(int(g_max_m))
                 self._gather_max_march_spin.blockSignals(False)
+            if isinstance(data.get("enable_profile_sync"), bool):
+                self._cb_profile_sync.blockSignals(True)
+                self._cb_profile_sync.setChecked(data["enable_profile_sync"])
+                self._cb_profile_sync.blockSignals(False)
         except Exception:
             pass
 
@@ -672,6 +683,7 @@ class SimpleModePanel(QWidget):
                 "train_camps": [k for k, cb in self._train_camp_cbs.items() if cb.isChecked()],
                 "gather_level": int(self._gather_level_cb.currentData() or 0),
                 "gather_max_march_minutes": int(self._gather_max_march_spin.value()),
+                "enable_profile_sync": bool(self._cb_profile_sync.isChecked()),
             }
             self._user_cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:

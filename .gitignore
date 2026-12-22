@@ -7,3 +7,4 @@ dist/
 *.spec
 *.log
 workflows/rok_user_config.json
+workflows/rok_profiles.json

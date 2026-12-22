@@ -25,6 +25,7 @@ from autopilot.models import MatchResult, Rect
 from autopilot.vision.matcher import find_template, load_image_unicode
 from autopilot.vision.ocr import get_ocr_engine
 from autopilot.vision.tutorial import find_tutorial_spotlight
+from autopilot.rok.profile import GovernorProfile, ProfileStore
 
 
 # Reference 1280x720 coordinates (derived from MIT RoK layout conventions, auto-scaled at runtime)
@@ -49,6 +50,11 @@ POS_ALLIANCE_HELP_ALL = (650, 650)
 
 # Modal X close fallback (center of reference WINDOW_IMG_PATH (1065, 56, 1128, 112))
 POS_MODAL_CLOSE_X = (1096, 84)
+# Governor profile modal (measured from real 1280x720 game viewport)
+POS_GOVERNOR_AVATAR = (48, 60)          # Top-left red/gold dragon circular avatar
+POS_PROFILE_CLOSE_X = (1182, 58)        # Profile modal X button (wider than POS_MODAL_CLOSE_X)
+ROI_PROFILE_TITLE = (440, 40, 400, 70)
+ROI_PROFILE_INFO = (420, 120, 740, 260)
 # Proven button fallback positions (used only after confirming the expected panel is open)
 POS_FALLBACK_GATHER = (950, 500)
 POS_FALLBACK_NEW_TROOPS = (1010, 145)
@@ -101,6 +107,10 @@ class RoKConfig:
     enable_quests: bool = True
     enable_alliance_help: bool = True
     enable_alliance_request: bool = True
+
+    enable_profile_sync: bool = True
+    auto_scan_buildings_on_new_profile: bool = True
+    profiles_path: str = "workflows/rok_profiles.json"
 
     loop_forever: bool = True
     break_minutes: float = 2.0
@@ -164,6 +174,8 @@ class RoKTaskBot:
         self.last_upgraded_count: int = 0
         self.last_trained_count: int = 0
         self._tpl_cache: dict[str, Optional[np.ndarray]] = {}
+        self.profile_store = ProfileStore(self.config.profiles_path)
+        self.current_profile: Optional[GovernorProfile] = None
 
     # --- Lifecycle controls ---
 
@@ -3330,6 +3342,165 @@ class RoKTaskBot:
             self._log("INFO", "[联盟求助] 当前主城未发现待点击的联盟求助气泡。")
         return clicked
 
+    # --- Governor Profile & First-Time City Building Scan ---
+
+    _PROFILE_LABEL_NOISE = re.compile(
+        r"执政官资料|Governor\s*Profile|联盟|文明|战力|击杀积分|赛季功勋|历史最高|未开启|ID[:：]?",
+        re.I,
+    )
+    _KNOWN_BUILDINGS = (
+        "市政厅", "学院", "兵营", "靶场", "马厩", "攻城武器厂", "警戒塔",
+        "城墙", "医院", "商栈", "联盟中心", "仓库", "酒馆", "斥候营地",
+        "农场", "伐木场", "采石场", "金矿", "铁匠铺", "驿站", "纪念碑",
+    )
+    _PROFILE_NAME_TO_CAMP_KEY = {
+        "兵营": "barracks",
+        "靶场": "archery",
+        "马厩": "stable",
+        "攻城武器厂": "siege",
+    }
+
+    def _is_profile_modal_open(self, frame: np.ndarray) -> bool:
+        items = self._ocr_items(frame, roi_1280=ROI_PROFILE_TITLE, min_conf=0.35)
+        return self._find_regex_in_items(items, r"执政官资料|Governor\s*Profile") is not None
+
+    def _parse_governor_profile(self, items: list[MatchResult]) -> tuple[str, str, str]:
+        """Extract (governor_id, governor_name, alliance) from Governor Profile OCR items."""
+        gov_id = ""
+        gov_name = ""
+        alliance = ""
+        for it in items:
+            txt = self._normalize_ocr_text(it.text)
+            if not txt:
+                continue
+            if not gov_id:
+                m_id = re.search(r"(?:ID|Id|id)\s*[:：]?\s*(\d{5,15})", txt)
+                if m_id:
+                    gov_id = m_id.group(1)
+                    continue
+            if not alliance and txt.startswith("[") and "]" in txt:
+                alliance = txt
+                continue
+
+        candidates: list[MatchResult] = []
+        for it in items:
+            txt = self._normalize_ocr_text(it.text)
+            if not txt or len(txt) > 24 or it.center is None:
+                continue
+            if self._PROFILE_LABEL_NOISE.search(txt):
+                continue
+            if re.fullmatch(r"[\d,\.万亿]+", txt):
+                continue
+            if txt.startswith("[") and "]" in txt:
+                continue
+            candidates.append(it)
+
+        if candidates:
+            best = min(candidates, key=lambda x: x.center[1])
+            gov_name = self._normalize_ocr_text(best.text)
+        if not gov_name and gov_id:
+            gov_name = f"执政官{gov_id}"
+        return gov_id, gov_name, alliance
+
+    def _close_profile_modal(self) -> None:
+        """Close Governor Profile modal via detected X or (1182, 58) — never Android BACK."""
+        frame = self._capture()
+        state, hit = self.detect_gui_state(frame)
+        if state == "WINDOW" and hit is not None and hit.center is not None:
+            self.driver.tap(hit.center[0], hit.center[1], jitter=3)
+            self._sleep(0.6)
+            return
+        self._tap_ref(*POS_PROFILE_CLOSE_X, wait_after=0.6)
+
+    def _read_selected_building_name(self, frame: np.ndarray) -> Optional[str]:
+        """Read building name from the blue ribbon directly above '等级 X' / 'Lv. X'."""
+        items = self._ocr_items(frame, roi_1280=(80, 100, 1100, 520), min_conf=0.3)
+        levels = [
+            it
+            for it in items
+            if it.center is not None
+            and re.match(r"^(?:等级|等級|Lv\.?|Level)\s*\d+", self._normalize_ocr_text(it.text), re.I)
+        ]
+        if not levels:
+            return None
+        for it in items:
+            if it.center is None:
+                continue
+            txt = self._normalize_ocr_text(it.text)
+            if not txt or len(txt) > 10:
+                continue
+            if re.match(r"^(?:等级|等級|Lv\.?|Level)\s*\d+", txt, re.I):
+                continue
+            if any(
+                abs(lv.center[0] - it.center[0]) < 100 and 15 < lv.center[1] - it.center[1] < 80
+                for lv in levels
+            ):
+                for std_name in self._KNOWN_BUILDINGS:
+                    if std_name in txt or txt in std_name:
+                        return std_name
+                return txt
+        return None
+
+    def _apply_profile_building_hints(self, profile: GovernorProfile) -> None:
+        """Pre-populate known camp positions into self._camp_pos for troop training."""
+        for zh_name, camp_key in self._PROFILE_NAME_TO_CAMP_KEY.items():
+            pt = profile.first_pos(zh_name)
+            if pt is not None:
+                self._camp_pos[camp_key] = pt
+
+    def task_identify_governor_profile(self) -> Optional[GovernorProfile]:
+        self._set_task("识别执政官档案")
+        self._ensure_home_city()
+        self._tap_ref(*POS_GOVERNOR_AVATAR, wait_after=1.0)
+        frame = self._capture()
+        if not self._is_profile_modal_open(frame):
+            self._log("WARN", "未检测到执政官资料弹窗，跳过档案识别。")
+            return None
+        items = self._ocr_items(frame, roi_1280=ROI_PROFILE_INFO, min_conf=0.3)
+        gov_id, gov_name, alliance = self._parse_governor_profile(items)
+        self._close_profile_modal()
+        if not gov_id and not gov_name:
+            self._log("WARN", "未能从执政官资料界面识别到 ID 或名字。")
+            return None
+        profile, is_new = self.profile_store.get_or_create(gov_id, gov_name, alliance)
+        self.profile_store.save_profile(profile)
+        self.current_profile = profile
+        self._apply_profile_building_hints(profile)
+        self._log(
+            "INFO",
+            f"{'新建' if is_new else '载入'}执政官档案: {profile.name} "
+            f"(ID={profile.governor_id or '未知'})，已记录建筑 {len(profile.buildings)} 类。",
+        )
+        return profile
+
+    def task_scan_city_buildings(self) -> int:
+        """One-time safe scan of visible 22-point city grid to record building names & coords."""
+        if self.current_profile is None:
+            return 0
+        self._set_task("首次建档：扫描主城建筑")
+        self._ensure_home_city()
+        self._recenter_home_city()
+        added = 0
+        for x, y in self._build_city_scan_points():
+            self._check_control()
+            if self._blocked_overlap(self._capture(), (x, y, 40, 40)) > 0.5:
+                continue
+            self._tap_ref(x, y, wait_after=0.55)
+            frame = self._capture()
+            name = self._read_selected_building_name(frame)
+            if name:
+                if self.current_profile.record_building(name, (x, y)):
+                    added += 1
+                    self._log("INFO", f"已记录建筑: {name} @ ({x}, {y})")
+                # 点主城下方安全空地取消选中，避免下次点到同一座建筑的按钮环
+                self._tap_ref(640, 600, wait_after=0.25)
+            else:
+                self._dismiss_popups_safely(1)
+        self.profile_store.save_profile(self.current_profile)
+        self._apply_profile_building_hints(self.current_profile)
+        self._log("SUCCESS", f"建筑扫描完成，新增记录 {added} 个位置。")
+        return added
+
     # =========================================================================
     # Task Fault Isolation & Main Loop
     # =========================================================================
@@ -3378,6 +3549,15 @@ class RoKTaskBot:
         self._log("INFO", "启动【万国觉醒 · 一键任务中心】挂机循环...")
 
         try:
+            if self.config.enable_profile_sync:
+                _, prof = self._run_task_safely("执政官档案识别", self.task_identify_governor_profile)
+                if (
+                    prof is not None
+                    and not prof.has_buildings()
+                    and self.config.auto_scan_buildings_on_new_profile
+                ):
+                    self._run_task_safely("首次建档建筑扫描", self.task_scan_city_buildings)
+
             while True:
                 self._check_control()
                 self.cycles_completed += 1
