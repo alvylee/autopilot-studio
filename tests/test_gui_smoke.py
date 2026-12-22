@@ -70,6 +70,21 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     win._simple_panel.clear_upgrade_building_positions()
     assert win._simple_panel.upgrade_building_positions() == []
 
+    # Test Academy coordinate picking (960x540 -> normalized 1280x720: (480, 280)) & auto-enable tech research
+    win._start_pick_academy()
+    app.processEvents()
+    assert win._pending_pick_academy is True
+    assert win._canvas.mode == "pick_point"
+    win._on_canvas_point_picked(360, 210, "#ffffff")
+    assert win._pending_pick_academy is False
+    assert win._canvas.mode == "browse"
+    cfg_tech = win._simple_panel.build_rok_config()
+    assert cfg_tech.tech_academy_pos == (480, 280)
+    assert cfg_tech.enable_tech is True
+    assert cfg_tech.tech_priority == "economy"
+    win._simple_panel.set_tech_academy_pos(None, persist=True)
+    assert win._simple_panel.build_rok_config().tech_academy_pos is None
+
     # Clean up test-created user config file
     (PROJECT_ROOT / "workflows" / "rok_user_config.json").unlink(missing_ok=True)
 

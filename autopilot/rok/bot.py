@@ -88,6 +88,10 @@ class RoKConfig:
     upgrade_building_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord picked by user (e.g. City Hall)
     upgrade_building_positions: list[tuple[int, int]] = field(default_factory=list)
 
+    enable_tech: bool = False
+    tech_priority: str = "economy"  # "economy" | "military" | "cycle"
+    tech_academy_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord of Academy
+
     enable_quests: bool = True
     enable_alliance_help: bool = True
     enable_alliance_request: bool = True
@@ -145,6 +149,7 @@ class RoKTaskBot:
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._gather_cycle_idx = 0
+        self._tech_cycle_idx = 0
         self.cycles_completed = 0
         self._ring_anchor: Optional[tuple[int, int]] = None
         self.last_upgraded_count: int = 0
@@ -1912,6 +1917,374 @@ class RoKTaskBot:
             self._log("WARN", "[建筑升级] 本轮未成功启动任何建筑升级（请核对上方日志原因）。")
         return upgraded_count > 0
 
+    # --- Plan A: Automatic Academy Tech Research ---
+
+    def _is_tech_branch_chooser_open(self, items: list[MatchResult]) -> bool:
+        """True when Academy's 2-card chooser (Economic Tech vs Military Tech) is visible."""
+        has_eco = self._find_regex_in_items(items, r"经济科技|经济|\bEconomic\b") is not None
+        has_mil = self._find_regex_in_items(items, r"军事科技|军事|\bMilitary\b") is not None
+        return has_eco and has_mil
+
+    def _is_tech_detail_modal_open(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        """True when a single technology's Research detail modal is open."""
+        if self._is_tech_branch_chooser_open(items):
+            return False
+        modal_items = self._filter_items_in_roi(frame, items, roi_1280=(220, 90, 860, 580))
+        if self._find_regex_in_items(
+            modal_items,
+            r"立即研究|Instant\s*Research|研究条件|研究时间|Research\s*Time|前置条件|Requirements?|Power\s*\+|战力\s*\+",
+        ) is not None:
+            return True
+        lower_items = self._filter_items_in_roi(frame, items, roi_1280=(320, 420, 840, 260))
+        return self._find_regex_in_items(lower_items, r"(?:研究|\bResearch\b)") is not None
+
+    def _is_tech_tree_open(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        """True when inside either Economic or Military tech tree screen."""
+        tree_items = self._filter_items_in_roi(frame, items, roi_1280=(80, 110, 1120, 570))
+        for it in tree_items:
+            m = re.search(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)", self._normalize_ocr_text(it.text))
+            if m:
+                curr, max_lv = int(m.group(1)), int(m.group(2))
+                if 1 <= max_lv <= 10 and 0 <= curr <= max_lv:
+                    return True
+        state, _ = self.detect_gui_state(frame)
+        if state == "WINDOW":
+            return (
+                self._find_regex_in_items(items, r"经济科技|军事科技|学院|科技|Economic|Military|Academy|Technology")
+                is not None
+            )
+        return False
+
+    def _open_academy_research_panel(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        """From a selected Academy's bottom action bar, tap the blue-flask Research button."""
+        if self._is_tech_branch_chooser_open(items) or self._is_tech_tree_open(frame, items):
+            return True
+
+        roi_bar = self._ring_search_roi()
+        # 1. MIT blue-flask Research icon template
+        tpl_hit = self._match_templates(
+            frame, ("tech_research_button.png",), threshold=0.72, roi_1280=roi_bar
+        )
+        if tpl_hit is not None and tpl_hit.center is not None:
+            self._emit_frame(frame, [tpl_hit])
+            self.driver.tap(tpl_hit.center[0], tpl_hit.center[1], jitter=3)
+            self._log(
+                "INFO",
+                f"[自动科技] 模板命中学院【研究】图标 ({tpl_hit.center[0]}, {tpl_hit.center[1]})，正在进入科技界面...",
+            )
+            self._sleep(1.2)
+            return True
+
+        # 2. Short bilingual OCR label in action bar
+        bar_items = self._filter_items_in_roi(frame, items, roi_1280=roi_bar)
+        ocr_hit = self._find_regex_in_items(
+            [it for it in bar_items if len(self._normalize_ocr_text(it.text)) <= 10],
+            r"^(?:研究|科技|Research|Technology)$",
+        )
+        if ocr_hit is not None and ocr_hit.center is not None:
+            self._emit_frame(frame, [ocr_hit])
+            self.driver.tap(ocr_hit.center[0], ocr_hit.center[1], jitter=3)
+            self._log("INFO", f"[自动科技] 点击学院操作栏【{ocr_hit.text}】，正在进入科技界面...")
+            self._sleep(1.2)
+            return True
+
+        return False
+
+    def _find_upgradeable_tech_nodes(
+        self, frame: np.ndarray, items: list[MatchResult]
+    ) -> list[tuple[int, int, str]]:
+        """Find visible non-maxed tech nodes (curr/max with curr < max), prioritizing bright unlocked nodes left-to-right."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        tree_items = self._filter_items_in_roi(frame, items, roi_1280=(80, 110, 1120, 570))
+        candidates: list[tuple[int, int, int, str]] = []  # (locked_rank, cx, cy, label)
+        has_hsv = frame is not None and frame.ndim == 3
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV) if has_hsv else None
+
+        for it in tree_items:
+            if it.center is None:
+                continue
+            norm = self._normalize_ocr_text(it.text)
+            m = re.search(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)", norm)
+            if not m:
+                continue
+            curr, max_lv = int(m.group(1)), int(m.group(2))
+            if not (1 <= max_lv <= 10 and 0 <= curr < max_lv):
+                continue
+            cx, cy = it.center
+            if any(abs(cx - px) <= 45 and abs(cy - py) <= 45 for _, px, py, _ in candidates):
+                continue
+
+            # Sample a small patch slightly above the x/y badge to prefer vibrant unlocked tech icons over grey locked ones
+            locked_rank = 0
+            if hsv is not None:
+                py0 = max(0, cy - int(round(48 * h / float(REF_H))))
+                py1 = max(py0 + 1, min(h, cy - int(round(6 * h / float(REF_H)))))
+                px0 = max(0, cx - int(round(26 * w / float(REF_W))))
+                px1 = max(px0 + 1, min(w, cx + int(round(26 * w / float(REF_W)))))
+                patch = hsv[py0:py1, px0:px1]
+                if patch.size > 0:
+                    mean_sat = float(np.mean(patch[:, :, 1]))
+                    mean_val = float(np.mean(patch[:, :, 2]))
+                    if mean_sat < 35 and mean_val < 130:
+                        locked_rank = 1
+
+            candidates.append((locked_rank, cx, cy, f"{curr}/{max_lv}"))
+
+        candidates.sort(key=lambda row: (row[0], row[1], row[2]))
+        return [(cx, cy, lbl) for _, cx, cy, lbl in candidates[:6]]
+
+    def _try_research_in_detail_modal(self, branch_name: str) -> str:
+        """Inside a tech detail modal, follow prerequisite GO chain (up to 5 hops) and start normal Research.
+
+        Returns one of: 'started' | 'busy' | 'skip_node' | 'exited_to_city'.
+        """
+        go_hops = 0
+        max_go_hops = 5
+
+        for _step in range(12):
+            frame2 = self._capture()
+            items2 = self._ocr_items(frame2)
+            self._check_safety_guards(frame2, items2)
+
+            state, _ = self.detect_gui_state(frame2)
+            if (
+                state == "HOME"
+                and not self._is_tech_detail_modal_open(frame2, items2)
+                and not self._is_tech_tree_open(frame2, items2)
+            ):
+                return "exited_to_city"
+
+            if not self._is_tech_detail_modal_open(frame2, items2):
+                return "skip_node"
+
+            modal_items = self._filter_items_in_roi(frame2, items2, roi_1280=(320, 120, 900, 560))
+
+            # Priority 1: Already researching / Speed Up / Queue Full
+            busy_tpl = self._match_templates(
+                frame2, ("speed_up_button.png",), threshold=0.74, roi_1280=(460, 140, 760, 530)
+            )
+            busy_hit = busy_tpl or self._find_regex_in_items(
+                modal_items,
+                r"研究中|正在研究|加速|Speed\s*Up|Researching|队列已满|Queue\s*Full|已有科技",
+            )
+            if busy_hit is not None:
+                self._log(
+                    "INFO",
+                    f"[自动科技 · {branch_name}] 检测到【{busy_hit.text or busy_hit.label}】（当前已有研究进行中），结束本轮科技检查。",
+                )
+                return "busy"
+
+            # Priority 2: Missing prerequisite ("前往 / GO") -> jump to prerequisite tech (if Academy Lv insufficient, safely abort branch)
+            go_hit = self._find_prereq_go_button(frame2, items2)
+            if go_hit is not None and go_hit.center is not None:
+                if go_hops >= max_go_hops:
+                    self._log("WARN", f"[自动科技 · {branch_name}] 前置科技跳转已达 {max_go_hops} 层上限，尝试下一个科技。")
+                    return "skip_node"
+                go_hops += 1
+                self._emit_frame(frame2, [go_hit])
+                self.driver.tap(go_hit.center[0], go_hit.center[1], jitter=4)
+                self._log(
+                    "INFO",
+                    f"[自动科技 · {branch_name}] 检测到前置未达标（第 {go_hops} 层），点击【前往/GO】({go_hit.center[0]}, {go_hit.center[1]})...",
+                )
+                self._sleep(1.1)
+                continue
+
+            # Priority 3: Resource shortage or Academy level too low -> skip this tech node
+            short_hit = self._find_regex_in_items(
+                modal_items,
+                r"资源不足|学院等级不足|未解锁|Insufficient|Not\s*Enough|Buy\s*Now|Requires\s*Academy",
+            )
+            if short_hit is not None:
+                self._log(
+                    "INFO",
+                    f"[自动科技 · {branch_name}] 该科技提示【{short_hit.text}】，尝试下一个科技。",
+                )
+                return "skip_node"
+
+            # Priority 4: Click normal Research button (NEVER Instant Research / gem button!)
+            res_roi_items = self._filter_items_in_roi(frame2, items2, roi_1280=(320, 420, 840, 260))
+            res_candidates = [
+                it
+                for it in res_roi_items
+                if it.center is not None
+                and re.search(r"(?:研究|\bResearch\b)", self._normalize_ocr_text(it.text), flags=re.IGNORECASE)
+                and not re.search(
+                    r"Instant|立即|宝石|\bGem", self._normalize_ocr_text(it.text), flags=re.IGNORECASE
+                )
+            ]
+            res_hit: Optional[MatchResult] = (
+                max(res_candidates, key=lambda it: it.center[0] if it.center is not None else -1)
+                if res_candidates
+                else None
+            )
+            if res_hit is None:
+                res_hit = self._find_cyan_action_button(
+                    frame2, roi_1280=(600, 440, 560, 230), label="面板研究按钮"
+                )
+
+            if res_hit is not None and res_hit.center is not None:
+                self._emit_frame(frame2, [res_hit])
+                self.driver.tap(res_hit.center[0], res_hit.center[1], jitter=4)
+                self._log(
+                    "INFO",
+                    f"[自动科技 · {branch_name}] 已点击【研究/Research】({res_hit.center[0]}, {res_hit.center[1]})，正在校验结果...",
+                )
+                self._sleep(1.3)
+
+                after_frame = self._capture()
+                after_items = self._ocr_items(after_frame, roi_1280=(220, 100, 860, 540))
+                self._check_safety_guards(after_frame, after_items)
+                q_blocked = self._find_regex_in_items(
+                    after_items, r"队列已满|已有科技|Queue\s*Full|Already\s*Researching"
+                )
+                if q_blocked is not None:
+                    self._log("INFO", f"[自动科技 · {branch_name}] 弹出【{q_blocked.text}】，结束本轮科技检查。")
+                    return "busy"
+                r_blocked = self._find_regex_in_items(
+                    after_items, r"资源不足|学院等级|Insufficient|Not\s*Enough|Buy\s*Now|Requires\s*Academy"
+                )
+                if r_blocked is not None:
+                    self._log("INFO", f"[自动科技 · {branch_name}] 点击研究后弹出【{r_blocked.text}】，尝试下一个科技。")
+                    return "skip_node"
+
+                if self._is_tech_detail_modal_open(after_frame, after_items):
+                    started_cue = self._find_regex_in_items(after_items, r"加速|研究中|Speed\s*Up|Researching")
+                    if started_cue is None:
+                        if self._find_prereq_go_button(after_frame, after_items) is not None and go_hops < max_go_hops:
+                            continue
+                        self._log("WARN", f"[自动科技 · {branch_name}] 点击研究后详情窗未关闭（可能条件未满足），尝试下一个科技。")
+                        return "skip_node"
+
+                self._log("SUCCESS", f"[自动科技 · {branch_name}] 校验通过，已成功启动科技研究！")
+                return "started"
+
+            return "skip_node"
+
+        return "skip_node"
+
+    def task_upgrade_tech(self) -> bool:
+        """Plan A: Automatic Academy tech research (visible screen nodes, prerequisite GO chain, no gem spending)."""
+        self._set_task("自动升级科技")
+        self._log("INFO", f">>> 开始任务：自动升级科技（方案A · 策略={self.config.tech_priority}）")
+
+        if not self.config.tech_academy_pos:
+            self._log(
+                "WARN",
+                "[自动科技] 尚未指定学院位置！请先在左侧点击【指定学院】，并在右侧画面点一下你的学院（只需点一次，以后自动记住）。",
+            )
+            return False
+
+        eco = ("economy", "经济科技")
+        mil = ("military", "军事科技")
+        if self.config.tech_priority == "military":
+            branches = [mil, eco]
+        elif self.config.tech_priority == "cycle":
+            branches = [eco, mil] if (self._tech_cycle_idx % 2 == 0) else [mil, eco]
+            self._tech_cycle_idx += 1
+        else:
+            branches = [eco, mil]
+
+        ax, ay = self.config.tech_academy_pos
+        for branch_key, branch_name in branches:
+            self._check_control()
+            self._dismiss_popups_safely(2)
+            self._ensure_home_city()
+            self._ring_anchor = (ax, ay)
+
+            self._log("INFO", f"[自动科技 · {branch_name}] 点击指定学院 ({ax}, {ay})...")
+            self._tap_ref(ax, ay, wait_after=1.1, jitter=4)
+
+            chk_frame = self._capture()
+            chk_items = self._ocr_items(chk_frame)
+            self._check_safety_guards(chk_frame, chk_items)
+
+            # Check if Academy itself is busy/upgrading or if 1st tap only collected a finished research bubble
+            bar_items = self._filter_items_in_roi(chk_frame, chk_items, roi_1280=self._ring_search_roi())
+            busy_bar = self._find_regex_in_items(bar_items, r"加速|Speed\s*Up|升级中|Upgrading|研究中|Researching")
+            if busy_bar is not None:
+                self._log("INFO", f"[自动科技] 学院操作栏显示【{busy_bar.text}】（正在升级或研究中），跳过本轮。")
+                if self.config.enable_alliance_request:
+                    self._tap_visible_help_bubbles(max_taps=2, log_prefix="[自动科技·联盟求助]")
+                return False
+
+            if not self._open_academy_research_panel(chk_frame, chk_items):
+                self._log("INFO", "[自动科技] 首次点击学院未弹出研究入口（可能先领取了已完成科技），再点一次学院...")
+                self._tap_ref(ax, ay, wait_after=1.1, jitter=3)
+                chk_frame = self._capture()
+                chk_items = self._ocr_items(chk_frame)
+                self._check_safety_guards(chk_frame, chk_items)
+                if not self._open_academy_research_panel(chk_frame, chk_items):
+                    self._log("WARN", "[自动科技] 未能在学院操作栏找到【研究/Research】图标，跳过本轮科技升级。")
+                    return False
+
+            # Choose Economy or Military branch if on Academy's 2-branch chooser screen
+            scr_frame = self._capture()
+            scr_items = self._ocr_items(scr_frame)
+            self._check_safety_guards(scr_frame, scr_items)
+            if self._is_tech_branch_chooser_open(scr_items):
+                pat = r"经济科技|经济|\bEconomic\b" if branch_key == "economy" else r"军事科技|军事|\bMilitary\b"
+                b_hit = self._find_regex_in_items(scr_items, pat)
+                if b_hit is not None and b_hit.center is not None:
+                    self._emit_frame(scr_frame, [b_hit])
+                    self.driver.tap(b_hit.center[0], b_hit.center[1], jitter=4)
+                    self._log("INFO", f"[自动科技] 进入【{branch_name}】科技树...")
+                    self._sleep(1.1)
+                else:
+                    fallback_pt = (380, 380) if branch_key == "economy" else (900, 380)
+                    self._tap_ref(*fallback_pt, wait_after=1.1, jitter=4)
+
+            tree_frame = self._capture()
+            tree_items = self._ocr_items(tree_frame)
+            self._check_safety_guards(tree_frame, tree_items)
+
+            # Stop immediately if research is already running inside the tree
+            tree_busy = self._find_regex_in_items(
+                self._filter_items_in_roi(tree_frame, tree_items, roi_1280=(80, 90, 1120, 580)),
+                r"研究中|正在研究|加速|Speed\s*Up|Researching",
+            )
+            if tree_busy is not None:
+                self._log("INFO", f"[自动科技 · {branch_name}] 检测到【{tree_busy.text}】（已有科技研究中），跳过本轮。")
+                self._dismiss_popups_safely(3)
+                return False
+
+            candidates = self._find_upgradeable_tech_nodes(tree_frame, tree_items)
+            if not candidates:
+                self._log("INFO", f"[自动科技 · {branch_name}] 当前视野内未找到未满级科技节点，尝试另一分支。")
+                self._dismiss_popups_safely(3)
+                continue
+
+            h = tree_frame.shape[0]
+            y_lift = int(round(18 * h / float(REF_H)))
+            for cx, cy, frac_lbl in candidates:
+                self._check_control()
+                tap_y = max(int(round(115 * h / float(REF_H))), cy - y_lift)
+                self._log("INFO", f"[自动科技 · {branch_name}] 尝试科技节点 {frac_lbl} ({cx}, {tap_y})...")
+                self.driver.tap(cx, tap_y, jitter=3)
+                self._sleep(1.0)
+
+                outcome = self._try_research_in_detail_modal(branch_name)
+                if outcome == "started":
+                    self._dismiss_popups_safely(3)
+                    if self.config.enable_alliance_request:
+                        self._sleep(0.6)
+                        self._tap_visible_help_bubbles(max_taps=2, log_prefix="[自动科技·联盟求助]")
+                    return True
+                if outcome == "busy":
+                    self._dismiss_popups_safely(3)
+                    return False
+                if outcome == "exited_to_city":
+                    break
+                # Close just the detail modal so we can try the next candidate on the same tech tree
+                self._dismiss_popups_safely(1)
+
+            self._dismiss_popups_safely(3)
+
+        self._log("WARN", "[自动科技] 本轮未找到可直接启动研究的科技（可能均需更高等级学院或资源不足）。")
+        return False
+
     def task_claim_quests(self) -> int:
         """Open Quest panel (45,170), claim all Quests & Daily Objectives, and open 5 daily chests."""
         self._set_task("领取任务与活跃宝箱")
@@ -2101,6 +2474,15 @@ class RoKTaskBot:
                             any_action_succeeded = True
                     else:
                         summary_parts.append("建筑升级: 已跳过(异常)")
+                if self.config.enable_tech:
+                    ok, tech_val = self._run_task_safely("科技研究", self.task_upgrade_tech)
+                    if ok:
+                        tech_ok = bool(tech_val)
+                        summary_parts.append("科技研究: 已启动" if tech_ok else "科技研究: 未启动")
+                        if tech_ok:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("科技研究: 已跳过(异常)")
                 if self.config.enable_alliance_request:
                     ok, req_val = self._run_task_safely("联盟求助", self.task_request_alliance_help)
                     if ok:

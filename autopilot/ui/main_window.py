@@ -83,6 +83,7 @@ class MainWindow(QMainWindow):
         self._pending_guided_slot: Optional[tuple[str, str]] = None  # (slot_id, rel_path)
         self._pending_teach_button: bool = False
         self._pending_pick_upgrade_building: bool = False
+        self._pending_pick_academy: bool = False
         self._recorder = SmartActionRecorder(base_dir=base_dir)
         self._is_recording: bool = False
 
@@ -242,6 +243,7 @@ class MainWindow(QMainWindow):
         self._simple_panel.request_manual_adb.connect(self._manual_connect_adb_dialog)
         self._simple_panel.request_connect_demo.connect(self._quick_connect_demo)
         self._simple_panel.request_pick_upgrade_building.connect(self._start_pick_upgrade_building)
+        self._simple_panel.request_pick_academy.connect(self._start_pick_academy)
         self._simple_panel.request_module_toggle.connect(self._toggle_scene_category)
         self._simple_panel.request_world_target_changed.connect(self._apply_world_target)
         self._simple_panel.request_guided_crop.connect(self._start_guided_crop)
@@ -699,9 +701,25 @@ class MainWindow(QMainWindow):
         self._refresh_screen_once()
         self._pending_guided_slot = None
         self._pending_teach_button = False
+        self._pending_pick_academy = False
         self._pending_pick_upgrade_building = True
         self._guide_banner_lbl.setText(
             "🎯 请先确保主城处于默认居中视角，然后在下方画面点击一座想升级的建筑（第1座建议点市政厅，可重复添加学院/城墙/兵营等）！"
+        )
+        self._guide_banner.setVisible(True)
+        self._set_canvas_mode("pick_point")
+
+    def _start_pick_academy(self) -> None:
+        if self._driver is None or not self._driver.is_connected:
+            QMessageBox.information(self, "请先连接模拟器", "请先点击【一键连接 MuMu 模拟器】，主城画面出现后再点选学院。")
+            return
+        self._refresh_screen_once()
+        self._pending_guided_slot = None
+        self._pending_teach_button = False
+        self._pending_pick_upgrade_building = False
+        self._pending_pick_academy = True
+        self._guide_banner_lbl.setText(
+            "🧪 请在主城默认居中视角下，直接点击你的【学院】，软件会记住坐标并自动勾选【自动升级科技】！"
         )
         self._guide_banner.setVisible(True)
         self._set_canvas_mode("pick_point")
@@ -710,6 +728,7 @@ class MainWindow(QMainWindow):
         self._pending_guided_slot = None
         self._pending_teach_button = False
         self._pending_pick_upgrade_building = False
+        self._pending_pick_academy = False
         self._guide_banner.setVisible(False)
         self._set_canvas_mode("browse")
 
@@ -1179,6 +1198,28 @@ class MainWindow(QMainWindow):
                 "SUCCESS",
                 f"已{action_word}目标升级建筑 #{slot_num}: ({ref_x}, {ref_y})（1280x720 基准，当前共 {total} 座）。",
             )
+            self._set_canvas_mode("browse")
+            return
+
+        if self._pending_pick_academy:
+            self._pending_pick_academy = False
+            self._guide_banner.setVisible(False)
+            frame = self._canvas.current_frame()
+            if frame is not None and frame.shape[1] > 0 and frame.shape[0] > 0:
+                h, w = frame.shape[:2]
+                ref_x = int(round(x * 1280.0 / float(w)))
+                ref_y = int(round(y * 720.0 / float(h)))
+            else:
+                ref_x, ref_y = x, y
+            self._simple_panel.set_tech_academy_pos((ref_x, ref_y), persist=True, auto_enable=True)
+            self._canvas.set_matches(
+                [MatchResult(found=True, rect=Rect(max(0, x - 34), max(0, y - 34), 68, 68), confidence=1.0, label="学院 ✓")]
+            )
+            self._simple_panel.set_live_hint(
+                f"✓ 已指定学院 ({ref_x}, {ref_y}) 并自动勾选【自动升级科技】！",
+                color="#047857",
+            )
+            self._append_log("SUCCESS", f"已指定并保存学院坐标: ({ref_x}, {ref_y})（1280x720 基准）。")
             self._set_canvas_mode("browse")
             return
 

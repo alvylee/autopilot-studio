@@ -32,6 +32,7 @@ class SimpleModePanel(QWidget):
     request_manual_adb = Signal()
     request_connect_demo = Signal()
     request_pick_upgrade_building = Signal()
+    request_pick_academy = Signal()
     request_start_stop_rok = Signal(object)  # RoKConfig (or None when stopping)
     request_pause = Signal()
 
@@ -55,6 +56,7 @@ class SimpleModePanel(QWidget):
         self._running = False
         self._recording = False
         self._upgrade_building_positions: list[tuple[int, int]] = []
+        self._tech_academy_pos: Optional[tuple[int, int]] = None
         self._user_cfg_path = self.base_dir / "workflows" / "rok_user_config.json"
 
         outer = QVBoxLayout(self)
@@ -244,6 +246,43 @@ class SimpleModePanel(QWidget):
         u_lay.addWidget(u_desc)
         vbox.addWidget(u_box)
 
+        # 3b. Tech Research (Plan A: Academy visible tree + priority + prereq GO)
+        t_box, t_lay = self._make_task_row_box()
+        self._cb_tech = QCheckBox("自动升级科技（学院研究 · 方案A）")
+        self._cb_tech.setChecked(False)
+        self._cb_tech.setStyleSheet("font-weight: 700; color: #0F172A;")
+        t_lay.addWidget(self._cb_tech)
+
+        t_opts = QHBoxLayout()
+        t_opts.setSpacing(6)
+        self._tech_priority_cb = QComboBox()
+        self._tech_priority_cb.addItem("优先经济科技", "economy")
+        self._tech_priority_cb.addItem("优先军事科技", "military")
+        self._tech_priority_cb.addItem("经济/军事轮流", "cycle")
+        self._tech_priority_cb.currentIndexChanged.connect(lambda _i: self._save_user_config())
+        self._btn_pick_academy = QPushButton("指定学院（点画面）")
+        self._btn_pick_academy.setToolTip("在主城默认视角下点一下你的学院，软件会记住坐标并自动勾选科技研究")
+        self._btn_pick_academy.clicked.connect(lambda: self.request_pick_academy.emit())
+        self._btn_clear_academy = QPushButton("清")
+        self._btn_clear_academy.setFixedWidth(34)
+        self._btn_clear_academy.setEnabled(False)
+        self._btn_clear_academy.clicked.connect(lambda: self.set_tech_academy_pos(None))
+        t_opts.addWidget(self._tech_priority_cb, 1)
+        t_opts.addWidget(self._btn_pick_academy, 1)
+        t_opts.addWidget(self._btn_clear_academy)
+        t_lay.addLayout(t_opts)
+
+        self._academy_pos_lbl = QLabel("未指定学院（点上方按钮并在主城点一下学院）")
+        self._academy_pos_lbl.setWordWrap(True)
+        self._academy_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        t_lay.addWidget(self._academy_pos_lbl)
+
+        t_desc = QLabel("自动点学院 → 进目标科技树 → 选当前视野未满级科技（缺前置自动点「GO」，绝不花宝石立即研究，启动后顺手求助）。")
+        t_desc.setWordWrap(True)
+        t_desc.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
+        t_lay.addWidget(t_desc)
+        vbox.addWidget(t_box)
+
         # 4. Quests + Alliance Help + Alliance Help Request + Tutorial (compact checklist)
         d_box, d_lay = self._make_task_row_box()
         self._cb_quests = QCheckBox("自动领取任务奖励 & 每日 5 个活跃宝箱")
@@ -388,6 +427,9 @@ class SimpleModePanel(QWidget):
             upgrade_attempts=int(self._upgrade_queues_spin.value()),
             upgrade_building_pos=positions[0] if positions else None,
             upgrade_building_positions=positions,
+            enable_tech=self._cb_tech.isChecked(),
+            tech_priority=str(self._tech_priority_cb.currentData() or "economy"),
+            tech_academy_pos=self._tech_academy_pos,
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
             enable_alliance_request=self._cb_alliance_request.isChecked(),
@@ -397,6 +439,26 @@ class SimpleModePanel(QWidget):
 
     def upgrade_building_positions(self) -> list[tuple[int, int]]:
         return list(self._upgrade_building_positions)
+
+    def set_tech_academy_pos(
+        self, pos: Optional[tuple[int, int]], persist: bool = True, auto_enable: bool = False
+    ) -> None:
+        self._tech_academy_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
+        if self._tech_academy_pos is not None:
+            ax, ay = self._tech_academy_pos
+            self._academy_pos_lbl.setText(f"✓ 已指定学院 ({ax}, {ay})")
+            self._academy_pos_lbl.setStyleSheet("color: #047857; font-size: 11px; font-weight: 700; border: none; background: transparent;")
+            self._btn_pick_academy.setText("重选学院")
+            self._btn_clear_academy.setEnabled(True)
+            if auto_enable:
+                self._cb_tech.setChecked(True)
+        else:
+            self._academy_pos_lbl.setText("未指定学院（点上方按钮并在主城点一下学院）")
+            self._academy_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+            self._btn_pick_academy.setText("指定学院（点画面）")
+            self._btn_clear_academy.setEnabled(False)
+        if persist:
+            self._save_user_config()
 
     def _refresh_building_pos_label(self) -> None:
         positions = self._upgrade_building_positions
@@ -480,6 +542,16 @@ class SimpleModePanel(QWidget):
                 self._upgrade_queues_spin.blockSignals(True)
                 self._upgrade_queues_spin.setValue(queues)
                 self._upgrade_queues_spin.blockSignals(False)
+            acad = data.get("tech_academy_pos")
+            if isinstance(acad, list) and len(acad) == 2:
+                self.set_tech_academy_pos((int(acad[0]), int(acad[1])), persist=False)
+            prio = data.get("tech_priority")
+            if isinstance(prio, str):
+                idx = self._tech_priority_cb.findData(prio)
+                if idx >= 0:
+                    self._tech_priority_cb.blockSignals(True)
+                    self._tech_priority_cb.setCurrentIndex(idx)
+                    self._tech_priority_cb.blockSignals(False)
         except Exception:
             pass
 
@@ -491,6 +563,10 @@ class SimpleModePanel(QWidget):
                 "upgrade_building_positions": positions,
                 "upgrade_building_pos": positions[0] if positions else None,
                 "upgrade_queues": int(self._upgrade_queues_spin.value()),
+                "tech_academy_pos": list(self._tech_academy_pos)
+                if self._tech_academy_pos is not None
+                else None,
+                "tech_priority": str(self._tech_priority_cb.currentData() or "economy"),
             }
             self._user_cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:

@@ -926,3 +926,147 @@ def test_tutorial_ocr_and_spotlight(monkeypatch) -> None:
     bot.task_tutorial(max_steps=10)
     assert state["phase"] == "done"
     assert len(driver.taps) == 2
+
+
+def test_upgrade_tech_plan_a_prereq_go_and_no_instant_gem(monkeypatch) -> None:
+    """Plan A Tech Research: opens Academy flask, picks Economy, skips maxed 5/5 node, follows prereq GO, never clicks Instant Research, and taps post-research Help bubble."""
+    state = {"phase": "city"}
+
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+
+    bar_frame = city_frame.copy()
+    flask_cx, flask_cy = _paste_tpl(bar_frame, "tech_research_button.png", 580, 580)
+
+    chooser_frame = np.full((720, 1280, 3), 45, dtype=np.uint8)
+    _paste_tpl(chooser_frame, "window.png", 1065, 56)
+
+    # Tech tree frame: maxed node 5/5 at (260, 260), unlocked bright node 2/5 at (460, 260)
+    tree_frame = np.full((720, 1280, 3), 45, dtype=np.uint8)
+    _paste_tpl(tree_frame, "window.png", 1065, 56)
+    cv2.rectangle(tree_frame, (430, 200), (490, 255), (220, 180, 40), -1)  # bright unlocked icon above 2/5
+
+    modal_frame = np.full((720, 1280, 3), 50, dtype=np.uint8)
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    help_city_frame = city_frame.copy()
+    help_cx, help_cy = _paste_tpl(help_city_frame, "city_help_bubble.png", 520, 280)
+
+    def make_frame() -> np.ndarray:
+        p = state["phase"]
+        if p == "bar":
+            return bar_frame
+        if p == "chooser":
+            return chooser_frame
+        if p == "tree":
+            return tree_frame
+        if p in ("modal_prereq", "modal_ready"):
+            return modal_frame
+        if p == "city_help":
+            return help_city_frame
+        return city_frame
+
+    def on_tap(x: int, y: int) -> None:
+        p = state["phase"]
+        if p == "city" and abs(x - 520) < 30 and abs(y - 310) < 30:
+            state["phase"] = "bar"
+        elif p == "bar" and abs(x - flask_cx) < 35 and abs(y - flask_cy) < 35:
+            state["phase"] = "chooser"
+        elif p == "chooser" and abs(x - 380) < 60 and abs(y - 380) < 60:
+            state["phase"] = "tree"
+        elif p == "tree" and abs(x - 460) < 35 and abs(y - 242) < 35:
+            state["phase"] = "modal_prereq"
+        elif p == "modal_prereq" and abs(x - 950) < 50 and abs(y - 310) < 40:
+            state["phase"] = "modal_ready"
+        elif p == "modal_ready" and abs(x - 860) < 50 and abs(y - 560) < 40:
+            state["phase"] = "city_help"
+        elif p == "city_help" and abs(x - help_cx) < 30 and abs(y - help_cy) < 30:
+            state["phase"] = "done"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            enable_tech=True,
+            tech_priority="economy",
+            tech_academy_pos=(520, 310),
+            enable_alliance_request=True,
+        ),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+        p = state["phase"]
+        if p == "chooser":
+            return [
+                _make_item("经济科技", 380, 380),
+                _make_item("军事科技", 900, 380),
+            ]
+        if p == "tree":
+            return [
+                _make_item("经济科技", 640, 75),
+                _make_item("5/5", 260, 260),
+                _make_item("2/5", 460, 260),
+            ]
+        if p == "modal_prereq":
+            return [
+                _make_item("前置条件 采石 5/5", 760, 310),
+                _make_item("前往", 950, 310),
+                _make_item("研究", 860, 560),
+            ]
+        if p == "modal_ready":
+            return [
+                _make_item("研究时间 00:35:00", 640, 220),
+                _make_item("立即研究", 540, 560, conf=0.99),
+                _make_item("研究", 860, 560, conf=0.90),
+            ]
+        return []
+
+    monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+
+    assert bot.task_upgrade_tech() is True
+    assert state["phase"] == "done"
+    # Never tapped maxed 5/5 node at (260, 242) and never tapped gem Instant Research at (540, 560)
+    assert not any(abs(tx - 260) < 30 and abs(ty - 242) < 30 for tx, ty in driver.taps)
+    assert not any(abs(tx - 540) < 35 and abs(ty - 560) < 35 for tx, ty in driver.taps)
+    assert any(abs(tx - 860) < 30 and abs(ty - 560) < 30 for tx, ty in driver.taps)
+    assert any(abs(tx - help_cx) < 25 and abs(ty - help_cy) < 25 for tx, ty in driver.taps)
+
+
+def test_upgrade_tech_skips_when_already_researching(monkeypatch) -> None:
+    """When Academy action bar or tech tree reports ongoing research ('研究中' / 'Speed Up'), skip cleanly without clicking Research."""
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+    state = {"tapped": False}
+
+    def on_tap(x: int, y: int) -> None:
+        if abs(x - 520) < 30 and abs(y - 310) < 30:
+            state["tapped"] = True
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=lambda: city_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            enable_tech=True,
+            tech_priority="military",
+            tech_academy_pos=(520, 310),
+            enable_alliance_request=False,
+        ),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(
+        bot,
+        "_ocr_items",
+        lambda _f, roi_1280=None, min_conf=0.42: [
+            _make_item("研究中 01:15:00", 600, 610),
+            _make_item("Speed Up", 680, 610),
+        ]
+        if state["tapped"]
+        else [],
+    )
+
+    assert bot.task_upgrade_tech() is False
+    assert len(driver.taps) == 1
+
