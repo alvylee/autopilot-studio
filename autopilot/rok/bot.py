@@ -55,6 +55,12 @@ POS_GOVERNOR_AVATAR = (48, 60)          # Top-left red/gold dragon circular avat
 POS_PROFILE_CLOSE_X = (1182, 58)        # Profile modal X button (wider than POS_MODAL_CLOSE_X)
 ROI_PROFILE_TITLE = (440, 40, 400, 70)
 ROI_PROFILE_INFO = (420, 120, 740, 260)
+# Full-screen subpage (e.g. City Theme / Appearance skin preview) top-left '<' back button
+# Measured from real 1280x720 game viewport; button bbox ~59x59 centered at (42, 39)
+POS_SUBPAGE_BACK_LEFT = (42, 39)
+ROI_SUBPAGE_BACK_BTN = (8, 8, 72, 66)
+ROI_APPEARANCE_LEFT = (120, 120, 260, 560)
+ROI_APPEARANCE_RIGHT = (860, 100, 320, 220)
 # Proven button fallback positions (used only after confirming the expected panel is open)
 POS_FALLBACK_GATHER = (950, 500)
 POS_FALLBACK_NEW_TROOPS = (1010, 145)
@@ -111,6 +117,9 @@ class RoKConfig:
     enable_profile_sync: bool = True
     auto_scan_buildings_on_new_profile: bool = True
     profiles_path: str = "workflows/rok_profiles.json"
+
+    enable_city_collect: bool = True
+    city_collect_interval_minutes: float = 30.0
 
     loop_forever: bool = True
     break_minutes: float = 2.0
@@ -176,6 +185,8 @@ class RoKTaskBot:
         self._tpl_cache: dict[str, Optional[np.ndarray]] = {}
         self.profile_store = ProfileStore(self.config.profiles_path)
         self.current_profile: Optional[GovernorProfile] = None
+        self._last_city_collect_ts: float = 0.0
+        self._city_resource_pos: dict[str, tuple[int, int]] = {}
 
     # --- Lifecycle controls ---
 
@@ -550,6 +561,35 @@ class RoKTaskBot:
             self._log("WARN", "检测到断线重连提示，已点击【重新连接】。")
             self._sleep(2.0)
 
+    def _has_gray_back_button_top_left(self, frame: np.ndarray) -> bool:
+        """True when top-left has the gray square '<' back button (not the red/gold avatar)."""
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return False
+        roi = self._scale_roi(frame, ROI_SUBPAGE_BACK_BTN)
+        crop = frame[roi.y : roi.y + roi.h, roi.x : roi.x + roi.w]
+        if crop.size == 0:
+            return False
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        # Gray button: low saturation (S <= 45) & mid-high brightness (110 <= V <= 225)
+        gray_ratio = float(cv2.inRange(hsv, (0, 0, 110), (180, 45, 225)).mean()) / 255.0
+        # Red avatar guard: must not contain significant high-sat red pixels
+        red1 = cv2.inRange(hsv, (0, 130, 120), (12, 255, 255))
+        red2 = cv2.inRange(hsv, (168, 130, 120), (180, 255, 255))
+        red_ratio = float(cv2.bitwise_or(red1, red2).mean()) / 255.0
+        return gray_ratio >= 0.45 and red_ratio < 0.05
+
+    def _is_appearance_subpage_open(self, frame: np.ndarray) -> bool:
+        """Detect City Theme / Appearance preview page that uses top-left '<' instead of 'X'."""
+        left_items = self._ocr_items(frame, roi_1280=ROI_APPEARANCE_LEFT, min_conf=0.3)
+        if self._find_regex_in_items(left_items, r"外观商城|使用中|筛选|City\s*Theme|Appearance|Skins?") is not None:
+            return True
+        right_items = self._ocr_items(frame, roi_1280=ROI_APPEARANCE_RIGHT, min_conf=0.3)
+        if self._find_regex_in_items(right_items, r"特殊属性|默认|Special\s*Buff") is not None:
+            return True
+        return False
+
     def _dismiss_popups_safely(self, max_taps: int = 3) -> None:
         """Close open modals cleanly using detected X button (never blindly tapping top-right shop/events)."""
         for _ in range(max_taps):
@@ -566,6 +606,12 @@ class RoKTaskBot:
                 self.driver.tap(hit.center[0], hit.center[1], jitter=3)
                 self._log("INFO", f"检测到弹窗关闭按钮 [X]，已点击关闭 ({hit.center[0]}, {hit.center[1]})。")
                 self._sleep(0.6)
+                continue
+
+            # Full-screen subpages (e.g. City Appearance / Skin preview) have a top-left '<' back button and no 'X'
+            if self._is_appearance_subpage_open(frame) or self._has_gray_back_button_top_left(frame):
+                self._tap_ref(*POS_SUBPAGE_BACK_LEFT, wait_after=0.7)
+                self._log("INFO", f"检测到子页面左上角返回键 [<]，已点击返回 {POS_SUBPAGE_BACK_LEFT}。")
                 continue
 
             # Unknown state: inspect modal OCR before touching anything
@@ -727,15 +773,97 @@ class RoKTaskBot:
         else:
             self._tap_ref(*POS_MENU_TOGGLE, wait_after=0.8)
 
+    def _find_search_pm_buttons_hsv(
+        self, frame: np.ndarray, roi_1280: tuple[int, int, int, int] = ROI_SEARCH_PANEL
+    ) -> tuple[Optional[MatchResult], Optional[MatchResult]]:
+        """Detect the cyan square '-' (left) and '+' (right) pair on the Search panel via HSV.
+
+        Measured at 1280x720: each button is ~27x27 px, horizontally aligned ~70px above '搜索',
+        with ~280px horizontal spacing between '-' and '+'.
+        Returns (dec_hit, inc_hit).
+        """
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return None, None
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        roi = self._scale_roi(frame, roi_1280)
+        rx, ry, rw, rh = roi.x, roi.y, roi.w, roi.h
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        if crop.size == 0:
+            return None, None
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (92, 155, 175), (112, 255, 255))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        squares: list[tuple[int, int, int, int, int, int]] = []
+        for c in contours:
+            x, y, bw, bh = cv2.boundingRect(c)
+            if not (20 * sx <= bw <= 52 * sx and 20 * sy <= bh <= 52 * sy):
+                continue
+            aspect = bw / float(max(1, bh))
+            if not (0.72 <= aspect <= 1.38):
+                continue
+            # Solid filled square check (reject thin line fragments)
+            if cv2.contourArea(c) / float(max(1, bw * bh)) < 0.65:
+                continue
+            ax, ay = rx + x, ry + y
+            squares.append((ax, ay, bw, bh, ax + bw // 2, ay + bh // 2))
+
+        if len(squares) < 2:
+            return None, None
+
+        # Find best horizontally aligned pair with expected ~280px spacing
+        best_pair: Optional[tuple[tuple, tuple]] = None
+        best_err = 1e9
+        for i in range(len(squares)):
+            for j in range(i + 1, len(squares)):
+                a, b = squares[i], squares[j]
+                if a[4] > b[4]:
+                    a, b = b, a
+                dy = abs(a[5] - b[5])
+                dx = b[4] - a[4]
+                if dy > 16 * sy or not (190 * sx <= dx <= 360 * sx):
+                    continue
+                err = abs(dx - 280 * sx) + dy * 4
+                if err < best_err:
+                    best_err = err
+                    best_pair = (a, b)
+
+        if best_pair is None:
+            return None, None
+
+        dec_box, inc_box = best_pair
+        dec_hit = MatchResult(
+            found=True,
+            rect=Rect(dec_box[0], dec_box[1], dec_box[2], dec_box[3]),
+            confidence=0.95,
+            label="hsv:dec",
+        )
+        inc_hit = MatchResult(
+            found=True,
+            rect=Rect(inc_box[0], inc_box[1], inc_box[2], inc_box[3]),
+            confidence=0.95,
+            label="hsv:inc",
+        )
+        return dec_hit, inc_hit
+
     def _match_search_pm_button(
         self, frame: np.ndarray, kind: str, roi_1280: tuple[int, int, int, int]
     ) -> Optional[MatchResult]:
         """Match '+' ('inc') or '-' ('dec') on the Search panel and strictly disambiguate them.
 
-        Because '+' and '-' share the same cyan square + horizontal dark bar, cross-correlation
-        between them is ~0.67. Checking the opposite template on the exact matched patch prevents
-        '+' from ever matching '-' when maxed out (or '-' matching '+' at Lv.1).
+        Prefers HSV cyan-square pair detection (robust across client updates/anti-aliasing),
+        falling back to template matching with opposite-template disambiguation.
         """
+        dec_hsv, inc_hsv = self._find_search_pm_buttons_hsv(frame, roi_1280=roi_1280)
+        hsv_hit = inc_hsv if kind == "inc" else dec_hsv
+        if hsv_hit is not None:
+            return hsv_hit
+
         tpl = "increasing_button.png" if kind == "inc" else "decreasing_button.png"
         opp = "decreasing_button.png" if kind == "inc" else "increasing_button.png"
         hit = self._match_templates(frame, (tpl,), threshold=0.78, roi_1280=roi_1280)
@@ -764,7 +892,7 @@ class RoKTaskBot:
         last_search_hit: Optional[MatchResult],
         tab_pos: tuple[int, int],
     ) -> None:
-        """Tap the level minus (-) button using decreasing_button.png template with smart fallback."""
+        """Tap the level minus (-) button using HSV/template detection with measured fallback."""
         dec_hit = self._match_search_pm_button(frame, "dec", roi_1280=ROI_SEARCH_PANEL)
         if dec_hit is not None and dec_hit.center is not None:
             self._emit_frame(frame, [dec_hit])
@@ -773,12 +901,12 @@ class RoKTaskBot:
             return
         if last_search_hit is not None and last_search_hit.center is not None:
             h, w = frame.shape[:2]
-            dx = int(round(115 * w / float(REF_W)))
-            dy = int(round(48 * h / float(REF_H)))
-            self.driver.tap(max(10, last_search_hit.center[0] - dx), max(10, last_search_hit.center[1] - dy), jitter=3)
+            dx = int(round(140 * w / float(REF_W)))
+            dy = int(round(70 * h / float(REF_H)))
+            self.driver.tap(max(10, last_search_hit.center[0] - dx), max(10, last_search_hit.center[1] - dy), jitter=2)
             self._sleep(0.45)
             return
-        self._tap_ref(tab_pos[0] - 95, 535, wait_after=0.45)
+        self._tap_ref(tab_pos[0] - 140, 417, wait_after=0.45)
 
     def _read_search_panel_level(
         self, frame: np.ndarray, tab_pos: tuple[int, int]
@@ -832,13 +960,13 @@ class RoKTaskBot:
         def _fallback_pt(kind: str, f: np.ndarray, opp_hit: Optional[MatchResult]) -> Optional[tuple[int, int]]:
             h, w = f.shape[:2]
             if opp_hit is not None and opp_hit.center is not None:
-                dx = int(round(225 * w / float(REF_W)))
+                dx = int(round(280 * w / float(REF_W)))
                 nx = opp_hit.center[0] + dx if kind == "inc" else opp_hit.center[0] - dx
                 return (max(10, min(w - 10, nx)), opp_hit.center[1])
             s_hit = _find_search_anchor(f)
             if s_hit is not None and s_hit.center is not None:
-                dx = int(round(115 * w / float(REF_W)))
-                dy = int(round(48 * h / float(REF_H)))
+                dx = int(round(140 * w / float(REF_W)))
+                dy = int(round(70 * h / float(REF_H)))
                 nx = s_hit.center[0] + dx if kind == "inc" else s_hit.center[0] - dx
                 ny = s_hit.center[1] - dy
                 return (max(10, min(w - 10, nx)), max(10, ny))
@@ -1451,6 +1579,7 @@ class RoKTaskBot:
             )
             res_name, tab_pos = resource_tabs.get(res_key, ("农田/粮食", POS_TAB_FOOD))
             squad_target_level = int(self.config.gather_level)
+            prev_timeout_lv: Optional[int] = None
 
             for dist_retry in range(3):
                 self._check_control()
@@ -1495,6 +1624,11 @@ class RoKTaskBot:
 
                 # Adjust resource level BEFORE searching (prevents getting stuck searching distant Lv.1 nodes!)
                 active_lv = self._set_gather_search_level(squad_target_level, tab_pos)
+                if prev_timeout_lv is not None and active_lv == prev_timeout_lv:
+                    self._log(
+                        "WARN",
+                        f"[野外采集] 矿级未发生变化（仍为 Lv.{active_lv}，可能 `-` 按钮被遮挡或当前矿级已达上限/下限）。",
+                    )
 
                 # Tap Search button (template `resource_search_button.png` OR relaxed OCR)
                 searched = False
@@ -1647,6 +1781,7 @@ class RoKTaskBot:
                             f"[野外采集] 目标【{res_name}】单程行军 {mm:02d}:{ss:02d} 超过上限 {max_m:g} 分钟，取消出征并调整等级重搜 ({dist_retry + 1}/3)...",
                         )
                         self._dismiss_popups_safely(3)
+                        prev_timeout_lv = active_lv
                         if active_lv is not None:
                             squad_target_level = (active_lv - 1) if active_lv > 1 else 5
                         elif squad_target_level <= 0:
@@ -3342,6 +3477,155 @@ class RoKTaskBot:
             self._log("INFO", "[联盟求助] 当前主城未发现待点击的联盟求助气泡。")
         return clicked
 
+    # --- In-City Resource Collection (Farm / Lumber Mill / Quarry / Goldmine) ---
+
+    _CITY_RES_PATTERNS: dict[str, tuple[str, str]] = {
+        "food": (r"^(?:农场|農場|Farm)$", "农场"),
+        "wood": (r"^(?:木材厂|木材廠|伐木场|伐木場|Lumber\s*Mill)$", "木材厂"),
+        "stone": (r"^(?:采石场|採石場|Quarry)$", "采石场"),
+        "gold": (r"^(?:金矿|金礦|Goldmine)$", "金矿"),
+    }
+
+    def _identify_city_resource(
+        self, frame: np.ndarray, items: Optional[list[MatchResult]] = None
+    ) -> tuple[Optional[str], Optional[MatchResult]]:
+        """Read the blue name ribbon of a selected resource building -> (res_key, title_item)."""
+        if items is None:
+            items = self._ocr_items(frame, roi_1280=(80, 100, 1100, 520), min_conf=0.3)
+        levels = [
+            it
+            for it in items
+            if it.center is not None
+            and re.match(r"^(?:等级|等級|Lv\.?|Level)\s*\d+", self._normalize_ocr_text(it.text), re.I)
+        ]
+        for key, (pat, _zh) in self._CITY_RES_PATTERNS.items():
+            for it in items:
+                if it.center is None:
+                    continue
+                txt = self._normalize_ocr_text(it.text)
+                if not txt or len(txt) > 12:
+                    continue
+                if not re.match(pat, txt, re.I):
+                    continue
+                if any(
+                    abs(lv.center[0] - it.center[0]) < 100 and 15 < lv.center[1] - it.center[1] < 80
+                    for lv in levels
+                ):
+                    return key, it
+        return None, None
+
+    def _locate_city_collect_hex(
+        self, frame: np.ndarray, title: MatchResult
+    ) -> Optional[tuple[int, int, int, int]]:
+        """Rightmost pale-blue hexagon below the resource ribbon (requires >= 2 hexes: left=Info, right=Collect)."""
+        if title.center is None:
+            return None
+        h, w = frame.shape[:2]
+        tx, ty = title.center
+        cands = [
+            b
+            for b in self._find_pale_blue_hexes(frame)
+            if b[1] > ty + 55 * h / REF_H and abs(b[0] - tx) < 520 * w / REF_W
+        ]
+        if len(cands) < 2:
+            return None
+        rightmost = max(cands, key=lambda b: b[0])
+        if self._blocked_overlap(frame, rightmost) > 0.35:
+            return None
+        return rightmost
+
+    def _collect_selected_resource(self, res_key: str, title: MatchResult, frame: np.ndarray) -> bool:
+        hexbox = self._locate_city_collect_hex(frame, title)
+        if hexbox is None:
+            return False
+        cx, cy, _bw, _bh = hexbox
+        self.driver.tap(cx, cy, jitter=4)
+        self._sleep(0.45)
+        zh_name = self._CITY_RES_PATTERNS[res_key][1]
+        self._log("SUCCESS", f"[城内采集] 已采集【{zh_name}】({cx}, {cy})。")
+        return True
+
+    def _is_city_collect_due(self) -> bool:
+        if self._last_city_collect_ts <= 0:
+            return True
+        interval_sec = max(60.0, float(self.config.city_collect_interval_minutes) * 60.0)
+        return (time.monotonic() - self._last_city_collect_ts) >= interval_sec
+
+    def _load_profile_resource_positions(self) -> dict[str, tuple[int, int]]:
+        """Pull known resource building coords from current_profile if available."""
+        out: dict[str, tuple[int, int]] = dict(self._city_resource_pos)
+        prof = getattr(self, "current_profile", None)
+        if prof is not None:
+            name_map = {
+                "food": ("农场",),
+                "wood": ("木材厂", "伐木场"),
+                "stone": ("采石场",),
+                "gold": ("金矿",),
+            }
+            for key, names in name_map.items():
+                if key in out:
+                    continue
+                for n in names:
+                    pt = prof.first_pos(n)
+                    if pt is not None:
+                        out[key] = pt
+                        break
+        return out
+
+    def task_city_collect(self) -> int:
+        """Collect each in-city resource building type once (Farm / Lumber Mill / Quarry / Goldmine)."""
+        self._set_task("城内采集")
+        self._log("INFO", ">>> 开始任务：城内采集（每种资源建筑仅点击一次）")
+        self._ensure_home_city()
+        self._recenter_home_city()
+
+        collected_keys: set[str] = set()
+        known_pos = self._load_profile_resource_positions()
+
+        # 1) Fast path: tap cached/profile coordinates first
+        for key, pt in list(known_pos.items()):
+            if key in collected_keys:
+                continue
+            self._check_control()
+            self._tap_ref(pt[0], pt[1], wait_after=0.55)
+            frame = self._capture()
+            det_key, title = self._identify_city_resource(frame)
+            if det_key == key and title is not None:
+                if self._collect_selected_resource(key, title, frame):
+                    collected_keys.add(key)
+            else:
+                self._dismiss_popups_safely(1)
+
+        # 2) Scan visible 22-point city grid for any resource type not yet collected
+        target_keys = ("food", "wood", "stone", "gold")
+        if len(collected_keys) < len(target_keys):
+            for x, y in self._build_city_scan_points():
+                if len(collected_keys) >= len(target_keys):
+                    break
+                self._check_control()
+                if self._blocked_overlap(self._capture(), (x, y, 40, 40)) > 0.5:
+                    continue
+                self._tap_ref(x, y, wait_after=0.5)
+                frame = self._capture()
+                det_key, title = self._identify_city_resource(frame)
+                if det_key is not None and title is not None:
+                    self._city_resource_pos.setdefault(det_key, (x, y))
+                    if det_key not in collected_keys:
+                        if self._collect_selected_resource(det_key, title, frame):
+                            collected_keys.add(det_key)
+                            continue
+                    # Already collected this type — dismiss selection cleanly
+                    self._tap_ref(640, 600, wait_after=0.2)
+                else:
+                    self._dismiss_popups_safely(1)
+
+        self._last_city_collect_ts = time.monotonic()
+        self._log(
+            "INFO",
+            f"[城内采集] 本次共采集 {len(collected_keys)} 类资源（下次在 {self.config.city_collect_interval_minutes:g} 分钟后）。",
+        )
+        return len(collected_keys)
+
     # --- Governor Profile & First-Time City Building Scan ---
 
     _PROFILE_LABEL_NOISE = re.compile(
@@ -3541,6 +3825,7 @@ class RoKTaskBot:
         self._stop_event.clear()
         self._pause_event.set()
         self.cycles_completed = 0
+        self._last_city_collect_ts = 0.0
 
         if not self.driver.is_connected:
             self.driver.connect()
@@ -3573,6 +3858,15 @@ class RoKTaskBot:
                         any_action_succeeded = True
                     else:
                         summary_parts.append("新手教程: 已跳过(异常)")
+                if self.config.enable_city_collect and self._is_city_collect_due():
+                    ok, c_val = self._run_task_safely("城内采集", self.task_city_collect)
+                    if ok:
+                        c_cnt = int(c_val or 0)
+                        summary_parts.append(f"城内采集: {c_cnt}类")
+                        if c_cnt > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("城内采集: 已跳过(异常)")
                 if self.config.enable_quests:
                     ok, claimed_val = self._run_task_safely("任务领取", self.task_claim_quests)
                     if ok:

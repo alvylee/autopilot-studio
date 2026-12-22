@@ -1577,3 +1577,86 @@ def test_tutorial_advisor_dialog_detected_and_advances_without_clicking_long_sen
     assert len(drv.taps) == 1
     assert drv.taps[0][0] > 900 and drv.taps[0][1] > 500
     assert any("顾问" in m and "对话" in m for m in logs)
+
+
+def test_dismiss_appearance_subpage_taps_top_left_back_not_android_back() -> None:
+    from unittest.mock import MagicMock
+    from autopilot.rok.bot import POS_SUBPAGE_BACK_LEFT
+
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot.detect_gui_state = MagicMock(side_effect=[("UNKNOWN", None), ("HOME", None)])
+    bot._is_appearance_subpage_open = MagicMock(return_value=True)
+    bot._tap_ref = MagicMock()
+
+    bot._dismiss_popups_safely(max_taps=2)
+
+    bot._tap_ref.assert_called_once()
+    assert bot._tap_ref.call_args.args[:2] == POS_SUBPAGE_BACK_LEFT
+    driver.press_key.assert_not_called()
+    driver.keyevent.assert_not_called()
+
+
+def test_has_gray_back_button_rejects_red_avatar() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Paint top-left region bright red (BGR) like the dragon avatar
+    frame[0:90, 0:90] = (0, 0, 220)
+    assert bot._has_gray_back_button_top_left(frame) is False
+
+    # Paint top-left region neutral gray like the '<' back button
+    gray_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    gray_frame[8:74, 8:80] = (170, 170, 170)
+    assert bot._has_gray_back_button_top_left(gray_frame) is True
+
+
+def test_find_search_pm_buttons_hsv_pair() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.full((720, 1280, 3), 235, dtype=np.uint8)
+    # Draw two cyan-blue squares matching real 1280x720 Search panel (BGR roughly 245, 165, 25)
+    frame[404:431, 295:322] = (245, 165, 25)  # '-' at (308, 417)
+    frame[404:431, 575:602] = (245, 165, 25)  # '+' at (588, 417)
+
+    dec_hit, inc_hit = bot._find_search_pm_buttons_hsv(frame)
+    assert dec_hit is not None and inc_hit is not None
+    assert abs(dec_hit.center[0] - 308) <= 2 and abs(dec_hit.center[1] - 417) <= 2
+    assert abs(inc_hit.center[0] - 588) <= 2 and abs(inc_hit.center[1] - 417) <= 2
+
+
+def test_city_collect_due_interval() -> None:
+    import time
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig(city_collect_interval_minutes=30.0))
+    assert bot._is_city_collect_due() is True  # First run always due
+
+    bot._last_city_collect_ts = time.monotonic()
+    assert bot._is_city_collect_due() is False  # Just ran -> skip
+
+    bot._last_city_collect_ts = time.monotonic() - 31 * 60
+    assert bot._is_city_collect_due() is True  # >30 min -> due again
+
+
+def test_locate_city_collect_hex_requires_two_hexes() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    title = MatchResult(found=True, rect=Rect(500, 260, 120, 40), confidence=0.95, text="农场")
+
+    # Only 1 pale-blue hex ('i' info button) -> must NOT tap!
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(568, 497, 102, 110)])
+    assert bot._locate_city_collect_hex(frame, title) is None
+
+    # 2 pale-blue hexes (left='i', right=collect) -> must return rightmost
+    bot._find_pale_blue_hexes = MagicMock(
+        return_value=[(568, 497, 102, 110), (833, 498, 102, 110)]
+    )
+    assert bot._locate_city_collect_hex(frame, title) == (833, 498, 102, 110)

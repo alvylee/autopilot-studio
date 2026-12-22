@@ -160,6 +160,12 @@ class SimpleModePanel(QWidget):
         self._cb_profile_sync.stateChanged.connect(lambda _s: self._save_user_config())
         vbox.addWidget(self._cb_profile_sync)
 
+        self._cb_city_collect = QCheckBox("城内采集（启动执行一次，之后每 30 分钟一次）")
+        self._cb_city_collect.setChecked(True)
+        self._cb_city_collect.setStyleSheet("font-weight: 700; color: #0F172A;")
+        self._cb_city_collect.stateChanged.connect(lambda _s: self._save_user_config())
+        vbox.addWidget(self._cb_city_collect)
+
         # 1. Gather Resource
         g_box, g_lay = self._make_task_row_box()
         self._cb_gather = QCheckBox("自动野外采集资源")
@@ -509,6 +515,7 @@ class SimpleModePanel(QWidget):
             enable_alliance_help=self._cb_alliance.isChecked(),
             enable_alliance_request=self._cb_alliance_request.isChecked(),
             enable_profile_sync=self._cb_profile_sync.isChecked(),
+            enable_city_collect=self._cb_city_collect.isChecked(),
             loop_forever=self._cb_loop.isChecked(),
             break_minutes=float(self._break_spin.value()),
         )
@@ -663,6 +670,10 @@ class SimpleModePanel(QWidget):
                 self._cb_profile_sync.blockSignals(True)
                 self._cb_profile_sync.setChecked(data["enable_profile_sync"])
                 self._cb_profile_sync.blockSignals(False)
+            if isinstance(data.get("enable_city_collect"), bool):
+                self._cb_city_collect.blockSignals(True)
+                self._cb_city_collect.setChecked(data["enable_city_collect"])
+                self._cb_city_collect.blockSignals(False)
         except Exception:
             pass
 
@@ -684,6 +695,7 @@ class SimpleModePanel(QWidget):
                 "gather_level": int(self._gather_level_cb.currentData() or 0),
                 "gather_max_march_minutes": int(self._gather_max_march_spin.value()),
                 "enable_profile_sync": bool(self._cb_profile_sync.isChecked()),
+                "enable_city_collect": bool(self._cb_city_collect.isChecked()),
             }
             self._user_cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
