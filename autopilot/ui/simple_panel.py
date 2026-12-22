@@ -265,12 +265,21 @@ class SimpleModePanel(QWidget):
         u_pick_row.addWidget(self._btn_clear_buildings)
         u_lay.addLayout(u_pick_row)
 
-        self._building_pos_lbl = QLabel("未指定（依次点选主城和其他要升级的建筑）")
+        self._building_pos_lbl = QLabel("未指定优先建筑（将自动按网格巡检当前主城视野内建筑）")
         self._building_pos_lbl.setWordWrap(True)
-        self._building_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        self._building_pos_lbl.setStyleSheet("color: #1D4ED8; font-size: 11px; font-weight: 600; border: none; background: transparent;")
         u_lay.addWidget(self._building_pos_lbl)
 
-        u_desc = QLabel("按顺序升级：缺前置自动点「GO」先升前置；主城升级中/资源不足或有第2队列时，自动接着升后面的其他建筑。")
+        self._cb_upgrade_auto_scan = QCheckBox("空队列时自动巡检当前视野内其他建筑（不拖镜头）")
+        self._cb_upgrade_auto_scan.setChecked(True)
+        self._cb_upgrade_auto_scan.setStyleSheet("color: #0F172A; font-size: 11px; font-weight: 600;")
+        self._cb_upgrade_auto_scan.setToolTip(
+            "优先升你指定的建筑（如主城+前置链）；如果队列还空着或未指定任何建筑，自动按安全网格逐个点选城内可见建筑尝试升级"
+        )
+        self._cb_upgrade_auto_scan.stateChanged.connect(lambda _s: (self._refresh_building_pos_label(), self._save_user_config()))
+        u_lay.addWidget(self._cb_upgrade_auto_scan)
+
+        u_desc = QLabel("混合模式：优先升指定建筑（缺前置自动点「前往」）；队列仍有空位时自动逐个巡检城内其他建筑。")
         u_desc.setWordWrap(True)
         u_desc.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
         u_lay.addWidget(u_desc)
@@ -459,6 +468,7 @@ class SimpleModePanel(QWidget):
             upgrade_attempts=int(self._upgrade_queues_spin.value()),
             upgrade_building_pos=positions[0] if positions else None,
             upgrade_building_positions=positions,
+            upgrade_auto_scan=self._cb_upgrade_auto_scan.isChecked(),
             enable_tech=self._cb_tech.isChecked(),
             tech_priority=str(self._tech_priority_cb.currentData() or "economy"),
             tech_academy_pos=self._tech_academy_pos,
@@ -502,10 +512,13 @@ class SimpleModePanel(QWidget):
                 f"#{i + 1}{'主城' if i == 0 else ''}({x},{y})"
                 for i, (x, y) in enumerate(positions)
             ]
-            self._building_pos_lbl.setText(f"✓ 已选 {len(positions)} 座：" + " → ".join(parts))
+            self._building_pos_lbl.setText(f"✓ 优先列表 ({len(positions)} 座)：" + " → ".join(parts))
             self._building_pos_lbl.setStyleSheet("color: #047857; font-size: 11px; font-weight: 700; border: none; background: transparent;")
+        elif self._cb_upgrade_auto_scan.isChecked():
+            self._building_pos_lbl.setText("未指定优先建筑（将自动按网格巡检当前主城视野内建筑）")
+            self._building_pos_lbl.setStyleSheet("color: #1D4ED8; font-size: 11px; font-weight: 600; border: none; background: transparent;")
         else:
-            self._building_pos_lbl.setText("未指定（依次点选主城和其他要升级的建筑）")
+            self._building_pos_lbl.setText("未指定（请点上方按钮选择建筑，或勾选下方自动巡检）")
             self._building_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
 
     def set_upgrade_building_positions(self, positions: list[tuple[int, int]], persist: bool = True) -> None:
@@ -574,6 +587,12 @@ class SimpleModePanel(QWidget):
                 self._upgrade_queues_spin.blockSignals(True)
                 self._upgrade_queues_spin.setValue(queues)
                 self._upgrade_queues_spin.blockSignals(False)
+            auto_scan = data.get("upgrade_auto_scan")
+            if isinstance(auto_scan, bool):
+                self._cb_upgrade_auto_scan.blockSignals(True)
+                self._cb_upgrade_auto_scan.setChecked(auto_scan)
+                self._cb_upgrade_auto_scan.blockSignals(False)
+                self._refresh_building_pos_label()
             acad = data.get("tech_academy_pos")
             if isinstance(acad, list) and len(acad) == 2:
                 self.set_tech_academy_pos((int(acad[0]), int(acad[1])), persist=False)
@@ -607,6 +626,7 @@ class SimpleModePanel(QWidget):
                 "upgrade_building_positions": positions,
                 "upgrade_building_pos": positions[0] if positions else None,
                 "upgrade_queues": int(self._upgrade_queues_spin.value()),
+                "upgrade_auto_scan": bool(self._cb_upgrade_auto_scan.isChecked()),
                 "tech_academy_pos": list(self._tech_academy_pos)
                 if self._tech_academy_pos is not None
                 else None,

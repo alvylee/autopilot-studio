@@ -1359,4 +1359,94 @@ def test_gather_checks_right_queue_bar_home_map_and_stops_when_full(monkeypatch)
     assert state3["magnifier_taps"] == 1
 
 
+def test_upgrade_hybrid_auto_scan_fills_queues_and_closes_stray_popup(monkeypatch) -> None:
+    """Hybrid auto-scan: pinned City Hall busy -> scans safe grid, closes stray Courier popup, upgrades 2 visible buildings, advances cursor."""
+    pinned_ch = (485, 305)
+    grid = RoKTaskBot._build_city_scan_points(exclude_positions=[pinned_ch])
+    assert len(grid) == 21  # 22 total minus 1 excluded near pinned_ch
+    assert all(240 <= x <= 1020 and 175 <= y <= 525 for x, y in grid)
+    assert pinned_ch not in grid
+
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+
+    ring_frame = city_frame.copy()
+    hex_cx, hex_cy = 640, 620
+    _draw_green_hex_upgrade(ring_frame, hex_cx, hex_cy, r=32)
+
+    modal_frame = city_frame.copy()
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    stray_pt = (415, 195)   # opens non-upgrade Courier Station popup
+    b1_pt = (560, 195)      # upgradeable building 1
+    b2_pt = (850, 195)      # upgradeable building 2
+    state = {"phase": "city", "target": "", "upgraded": [], "stray_closed": 0}
+
+    def make_frame() -> np.ndarray:
+        if state["phase"] == "ring":
+            return ring_frame
+        if state["phase"] in ("modal_ch_busy", "modal_stray", "modal_upgrade"):
+            return modal_frame
+        return city_frame
+
+    def on_tap(x: int, y: int) -> None:
+        p = state["phase"]
+        if p == "city":
+            if abs(x - pinned_ch[0]) < 30 and abs(y - pinned_ch[1]) < 30:
+                state["target"] = "ch"
+                state["phase"] = "ring"
+            elif abs(x - stray_pt[0]) < 25 and abs(y - stray_pt[1]) < 25:
+                state["target"] = "stray"
+                state["phase"] = "modal_stray"
+            elif abs(x - b1_pt[0]) < 25 and abs(y - b1_pt[1]) < 25 and "b1" not in state["upgraded"]:
+                state["target"] = "b1"
+                state["phase"] = "ring"
+            elif abs(x - b2_pt[0]) < 25 and abs(y - b2_pt[1]) < 25 and "b2" not in state["upgraded"]:
+                state["target"] = "b2"
+                state["phase"] = "ring"
+        elif p == "ring" and abs(x - hex_cx) < 35 and abs(y - hex_cy) < 35:
+            state["phase"] = "modal_ch_busy" if state["target"] == "ch" else "modal_upgrade"
+        elif p == "modal_upgrade" and abs(x - 860) < 50 and abs(y - 560) < 40:
+            state["upgraded"].append(state["target"])
+            state["phase"] = "city"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(
+            upgrade_attempts=2,
+            upgrade_building_positions=[pinned_ch],
+            upgrade_auto_scan=True,
+            enable_alliance_request=False,
+        ),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+
+    def fake_dismiss(max_taps: int = 2) -> None:
+        if state["phase"] == "modal_stray":
+            state["stray_closed"] += 1
+        state["phase"] = "city"
+
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", fake_dismiss)
+
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+        p = state["phase"]
+        if p == "modal_ch_busy":
+            return [_make_item("升级中 03:10:00", 820, 280), _make_item("加速", 960, 280)]
+        if p == "modal_stray":
+            return [_make_item("神秘商人", 640, 160), _make_item("兑换", 820, 420)]
+        if p == "modal_upgrade":
+            return [_make_item("建筑战力 +80", 640, 220), _make_item("升级", 860, 560)]
+        return []
+
+    monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+
+    assert bot.task_upgrade_building() is True
+    assert bot.last_upgraded_count == 2
+    assert state["upgraded"] == ["b1", "b2"]
+    assert state["stray_closed"] >= 1
+    assert bot._city_scan_cursor > 0
+
+
+
 

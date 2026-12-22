@@ -89,6 +89,7 @@ class RoKConfig:
     upgrade_attempts: int = 2
     upgrade_building_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord picked by user (e.g. City Hall)
     upgrade_building_positions: list[tuple[int, int]] = field(default_factory=list)
+    upgrade_auto_scan: bool = True  # Auto-scan visible Home City grid when queues remain free or no targets pinned
 
     enable_tech: bool = False
     tech_priority: str = "economy"  # "economy" | "military" | "cycle"
@@ -152,6 +153,7 @@ class RoKTaskBot:
         self._pause_event.set()
         self._gather_cycle_idx = 0
         self._tech_cycle_idx = 0
+        self._city_scan_cursor = 0
         self.cycles_completed = 0
         self._ring_anchor: Optional[tuple[int, int]] = None
         self.last_upgraded_count: int = 0
@@ -2290,10 +2292,10 @@ class RoKTaskBot:
                 self._dismiss_popups_safely(2)
                 return upgraded_count > 0
 
-        if not targets:
+        if not targets and not self.config.upgrade_auto_scan:
             self._log(
                 "WARN",
-                "[建筑升级] 尚未指定目标建筑！请先在左侧点击【+ 添加升级建筑】，并在右侧画面依次点选市政厅和其他要升级的建筑。",
+                "[建筑升级] 尚未指定目标建筑且未开启自动巡检！请点击【+ 添加升级建筑】或勾选「空队列时自动巡检当前视野内其他建筑」。",
             )
             return False
 
@@ -2343,11 +2345,107 @@ class RoKTaskBot:
                 )
                 self._recover_between_tasks(f"建筑升级目标#{idx + 1}")
 
+        # Phase 2 (Hybrid Mode): If queues are still free (or no targets pinned), auto-scan visible Home City grid
+        if self.config.upgrade_auto_scan and upgraded_count < max_starts and not queue_full:
+            all_scan_pts = self._build_city_scan_points(exclude_positions=targets)
+            if all_scan_pts:
+                start_offset = self._city_scan_cursor % len(all_scan_pts)
+                rotated_pts = all_scan_pts[start_offset:] + all_scan_pts[:start_offset]
+                self._log(
+                    "INFO",
+                    f"[建筑升级 · 自动巡检] 还有空闲建造队列（已启动 {upgraded_count}/{max_starts}），"
+                    f"按安全网格逐个尝试当前主城视野内建筑（共 {len(rotated_pts)} 个点位，不拖动镜头）...",
+                )
+                for step_i, (sx, sy) in enumerate(rotated_pts, start=1):
+                    if upgraded_count >= max_starts or queue_full:
+                        break
+                    self._check_control()
+                    self._city_scan_cursor = (start_offset + step_i) % len(all_scan_pts)
+                    if camera_panned:
+                        self._recenter_home_city()
+                        camera_panned = False
+                    self._ensure_home_city()
+                    try:
+                        self._ring_anchor = (sx, sy)
+                        self._tap_ref(sx, sy, wait_after=0.65, jitter=3)
+                        chk_frame = self._capture()
+
+                        # Fast safety/modal check (avoid OCR on empty grass!)
+                        state_chk, win_hit = self.detect_gui_state(chk_frame)
+                        if state_chk == "VERIFICATION" and win_hit is not None:
+                            self._trigger_verification_pause(chk_frame, win_hit)
+                            continue
+
+                        has_hex = (
+                            self._find_green_hex_upgrade(chk_frame) is not None
+                            or self._find_green_hex_beside_info(chk_frame) is not None
+                        )
+                        is_upg_modal = False
+                        if not has_hex and state_chk == "WINDOW":
+                            chk_items = self._ocr_items(chk_frame)
+                            self._check_safety_guards(chk_frame, chk_items)
+                            is_upg_modal = self._is_upgrade_modal_open(chk_frame, chk_items)
+                            if not is_upg_modal:
+                                # Non-upgrade popup (e.g. Courier Station / Monument / Expedition) -> close safely
+                                self._dismiss_popups_safely(1)
+                                continue
+
+                        if not has_hex and not is_upg_modal:
+                            # Empty grass, maxed building, or already upgrading (no green hex) -> skip quickly!
+                            continue
+
+                        self._log(
+                            "INFO",
+                            f"[建筑升级 巡检#{step_i}/{len(rotated_pts)}] 在 ({sx}, {sy}) 检测到可升级建筑，正在尝试升级...",
+                        )
+                        outcome = _traverse_upgrade_chain(f"巡检#{step_i}")
+                        if outcome == "upgraded":
+                            upgraded_count += 1
+                            if self.config.enable_alliance_request:
+                                self._sleep(0.6)
+                                self._tap_visible_help_bubbles(
+                                    max_taps=2, log_prefix=f"[建筑升级 巡检#{step_i}·联盟求助]"
+                                )
+                            if upgraded_count < max_starts:
+                                self._dismiss_popups_safely(2)
+                        elif outcome == "queue_full":
+                            queue_full = True
+                            break
+                        else:
+                            self._dismiss_popups_safely(1)
+                    except _BotAborted:
+                        raise
+                    except Exception as exc:
+                        self._log(
+                            "WARN",
+                            f"[建筑升级 巡检#{step_i}] 执行异常（{exc}），已跳过该点位继续巡检...",
+                        )
+                        self._recover_between_tasks(f"建筑升级巡检#{step_i}")
+
         self.last_upgraded_count = upgraded_count
         self._dismiss_popups_safely(2)
         if upgraded_count == 0:
             self._log("WARN", "[建筑升级] 本轮未成功启动任何建筑升级（请核对上方日志原因）。")
         return upgraded_count > 0
+
+    @staticmethod
+    def _build_city_scan_points(
+        exclude_positions: Sequence[tuple[int, int]] = (),
+    ) -> list[tuple[int, int]]:
+        """Build a staggered 22-point grid across the safe Home City playfield (1280x720), avoiding all HUD edges."""
+        rows: list[tuple[int, tuple[int, ...]]] = [
+            (195, (270, 415, 560, 705, 850, 995)),
+            (305, (340, 485, 630, 775, 920)),
+            (415, (270, 415, 560, 705, 850, 995)),
+            (505, (340, 485, 630, 775, 920)),
+        ]
+        pts: list[tuple[int, int]] = []
+        for y, xs in rows:
+            for x in xs:
+                if any(abs(x - ex) <= 55 and abs(y - ey) <= 55 for ex, ey in exclude_positions):
+                    continue
+                pts.append((x, y))
+        return pts
 
     # --- Plan A: Automatic Academy Tech Research ---
 

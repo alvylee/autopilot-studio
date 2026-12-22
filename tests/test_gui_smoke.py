@@ -62,6 +62,7 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert cfg.barbarian_rounds == 4
     assert cfg.enable_upgrade is True
     assert cfg.upgrade_attempts == 2
+    assert cfg.upgrade_auto_scan is True
     assert cfg.upgrade_building_pos == (640, 360)
     assert cfg.upgrade_building_positions == [(640, 360), (400, 480)]
     assert cfg.enable_quests is True
