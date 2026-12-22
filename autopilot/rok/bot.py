@@ -1530,7 +1530,7 @@ class RoKTaskBot:
         2. Low-confidence bilingual OCR (`前往|去升级|去建造|Go`, min_conf=0.28)
         3. Upper-right small cyan button detector when no Speed Up is present and prerequisites are unmet
         """
-        roi_prereq = (640, 130, 580, 450)
+        roi_prereq = (640, 130, 580, 490)
         go_hit = self._match_templates(frame, ("go_btn.png",), threshold=0.72, roi_1280=roi_prereq)
         if go_hit is not None:
             return go_hit
@@ -1635,14 +1635,6 @@ class RoKTaskBot:
                 frame2 = self._capture()
                 items2 = self._ocr_items(frame2)
                 self._check_safety_guards(frame2, items2)
-
-                # Priority A: Free completion anywhere
-                f_hit = self._find_regex_in_items(items2, r"免费|\bFree\b")
-                if f_hit is not None and f_hit.center is not None:
-                    self.driver.tap(f_hit.center[0], f_hit.center[1], jitter=4)
-                    self._log("SUCCESS", f"[建筑升级 {initial_label}] 点击【免费/Free】完成建造！")
-                    self._sleep(1.0)
-                    continue
 
                 # If we just landed on a building action bar (modal NOT open yet), tap the green hexagon Upgrade button
                 if not self._is_upgrade_modal_open(frame2, items2):
@@ -1808,10 +1800,10 @@ class RoKTaskBot:
                         self._dismiss_popups_safely(3)
                         return "skip_building"
 
-                    # If the Upgrade modal did NOT close and didn't transition to Speed Up / Free,
+                    # If the Upgrade modal did NOT close and didn't transition to Speed Up / Upgrading,
                     # don't falsely claim success (e.g. disabled Upgrade button with unmet prereqs)
                     if self._is_upgrade_modal_open(after_frame, after_items):
-                        started_cue = self._find_regex_in_items(after_items, r"加速|免费|升级中|Speed\s*Up|\bFree\b|Upgrading")
+                        started_cue = self._find_regex_in_items(after_items, r"加速|升级中|Speed\s*Up|Upgrading")
                         if started_cue is None:
                             if self._find_prereq_go_button(after_frame, after_items) is not None and go_hops < max_go_hops:
                                 self._log(
@@ -1840,18 +1832,10 @@ class RoKTaskBot:
             self._log("WARN", f"[建筑升级 {initial_label}] 连续跳转步数达到上限，跳过该建筑。")
             return "skip_building"
 
-        # Initial frame inspection: handle Free speedup or an already-open upgrade modal/ring
+        # Initial frame inspection: check if an upgrade modal or building action bar is already open
         frame = self._capture()
         items = self._ocr_items(frame)
         self._check_safety_guards(frame, items)
-        free_hit = self._find_regex_in_items(items, r"免费|\bFree\b")
-        if free_hit is not None and free_hit.center is not None:
-            self.driver.tap(free_hit.center[0], free_hit.center[1], jitter=4)
-            self._log("SUCCESS", "[建筑升级] 点击【免费/Free】立即完成建造！")
-            self._sleep(1.0)
-            frame = self._capture()
-            items = self._ocr_items(frame)
-            self._check_safety_guards(frame, items)
 
         already_open = self._is_upgrade_modal_open(frame, items) or _has_ring_upgrade_cue(frame, items)
         if already_open:

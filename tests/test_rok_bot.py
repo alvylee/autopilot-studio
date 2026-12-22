@@ -623,13 +623,18 @@ def test_upgrade_deep_4_level_prerequisite_chain_with_cyan_go(monkeypatch) -> No
                 _make_item("前置条件 采石场 Lv.8", 760, 260),
                 _make_item("升级", 860, 560),
             ]
-        return [_make_item("建筑战力 +120", 640, 220), _make_item("升级", 860, 560)]
+        return [
+            _make_item("免费", 1180, 90),
+            _make_item("建筑战力 +120", 640, 220),
+            _make_item("升级", 860, 560),
+        ]
 
     monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
 
     assert bot.task_upgrade_building() is True
     assert state["level"] == 4
     assert state["phase"] == "upgrading"
+    assert (1180, 90) not in driver.taps
 
 
 def test_run_skips_failing_tasks_and_continues_to_next_task(monkeypatch) -> None:
