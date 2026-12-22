@@ -50,6 +50,8 @@ POS_ALLIANCE_HELP_ALL = (650, 650)
 
 # Modal X close fallback (center of reference WINDOW_IMG_PATH (1065, 56, 1128, 112))
 POS_MODAL_CLOSE_X = (1096, 84)
+POS_RECONNECT_CONFIRM = (637, 482)      # Real 1280x720 center of cyan "确定" button in disconnect modal
+ROI_RECONNECT_BTN = (420, 400, 440, 150)
 # Governor profile modal (measured from real 1280x720 game viewport)
 POS_GOVERNOR_AVATAR = (48, 60)          # Top-left red/gold dragon circular avatar
 POS_PROFILE_CLOSE_X = (1182, 58)        # Profile modal X button (wider than POS_MODAL_CLOSE_X)
@@ -187,6 +189,9 @@ class RoKTaskBot:
         self.current_profile: Optional[GovernorProfile] = None
         self._last_city_collect_ts: float = 0.0
         self._city_resource_pos: dict[str, tuple[int, int]] = {}
+        self._city_collect_scanned_once: bool = False
+        self._train_scan_done_once: bool = False
+        self._camp_miss_count: dict[str, int] = {}
 
     # --- Lifecycle controls ---
 
@@ -554,12 +559,37 @@ class RoKTaskBot:
                 self._sleep(0.6)
                 return
 
-        # 3. Network reconnect dialog -> click Reconnect
-        reconn_hit = self._find_regex_in_items(ocr_list, r"重新连接|\bReconnect\b")
-        if reconn_hit is not None and reconn_hit.center is not None:
-            self.driver.tap(reconn_hit.center[0], reconn_hit.center[1], jitter=3)
-            self._log("WARN", "检测到断线重连提示，已点击【重新连接】。")
-            self._sleep(2.0)
+        # 3. Network disconnect/reconnect dialog -> click the cyan "确定/OK/Reconnect" button (NOT body text!)
+        disc_hit = self._find_regex_in_items(
+            ocr_list,
+            r"网络已断开|连接已断开|网络不稳定|重新连接|Network\s*Disconnected|Connection\s*Lost|\bReconnect\b",
+        )
+        if disc_hit is not None:
+            btn_hit: Optional[MatchResult] = None
+            # 3a) Prefer OCR button text inside the lower button zone (avoiding body sentence & "联系我们")
+            lower_items = [
+                it for it in ocr_list
+                if it.center is not None
+                and self._scale_pt(frame, 420, 400)[1] <= it.center[1] <= self._scale_pt(frame, 860, 560)[1]
+            ]
+            btn_hit = self._find_regex_in_items(
+                lower_items,
+                r"^(?:确定|确认|重试|重连|重新连接|OK|Confirm|Retry|Reconnect)$",
+            )
+            # 3b) Fallback: bright cyan action button in ROI_RECONNECT_BTN
+            if btn_hit is None:
+                btn_hit = self._find_cyan_action_button(
+                    frame, roi_1280=ROI_RECONNECT_BTN, label="断线重连确定按钮"
+                )
+            # 3c) Final fallback: measured 1280x720 center (637, 482)
+            if btn_hit is not None and btn_hit.center is not None:
+                tx, ty = btn_hit.center
+                self.driver.tap(tx, ty, jitter=4)
+                self._log("WARN", f"检测到断线重连弹窗，已点击【确定】按钮 ({tx}, {ty})。")
+            else:
+                tx, ty = self._tap_ref(*POS_RECONNECT_CONFIRM, wait_after=0.0)
+                self._log("WARN", f"检测到断线重连弹窗，已按兜底坐标点击【确定】({tx}, {ty})。")
+            self._sleep(2.5)
 
     def _has_gray_back_button_top_left(self, frame: np.ndarray) -> bool:
         """True when top-left has the gray square '<' back button (not the red/gold avatar)."""
@@ -2258,7 +2288,7 @@ class RoKTaskBot:
 
         self._ring_anchor = None
         self.last_upgraded_count = 0
-        targets = self.config.effective_upgrade_positions()
+        targets = self._get_effective_upgrade_positions()
         max_starts = max(1, self.config.upgrade_attempts)
         upgraded_count = 0
         queue_full = False
@@ -2963,7 +2993,8 @@ class RoKTaskBot:
         self._set_task("自动升级科技")
         self._log("INFO", f">>> 开始任务：自动升级科技（方案A · 策略={self.config.tech_priority}）")
 
-        if not self.config.tech_academy_pos:
+        academy_pos = self._get_effective_academy_pos()
+        if not academy_pos:
             self._log(
                 "WARN",
                 "[自动科技] 尚未指定学院位置！请先在左侧点击【指定学院】，并在右侧画面点一下你的学院（只需点一次，以后自动记住）。",
@@ -2980,7 +3011,7 @@ class RoKTaskBot:
         else:
             branches = [eco, mil]
 
-        ax, ay = self.config.tech_academy_pos
+        ax, ay = academy_pos
         for branch_key, branch_name in branches:
             self._check_control()
             self._dismiss_popups_safely(2)
@@ -3324,6 +3355,31 @@ class RoKTaskBot:
         self._dismiss_popups_safely(2)
         return "started" if ok else "fail"
 
+    def _sync_camp_pos_from_profile(self) -> None:
+        """Load saved Barracks/Archery/Stable/Siege coordinates from current_profile into self._camp_pos."""
+        prof = getattr(self, "current_profile", None)
+        if prof is None:
+            return
+        loaded: list[str] = []
+        for camp_key, (_pat, zh_name) in self._CAMP_PATTERNS.items():
+            if camp_key in self._camp_pos:
+                continue
+            pt = prof.first_pos(zh_name)
+            if pt is not None:
+                self._camp_pos[camp_key] = pt
+                loaded.append(f"{zh_name}({pt[0]},{pt[1]})")
+        if loaded:
+            self._log("INFO", f"[自动造兵] 已从执政官档案加载兵营坐标：{'、'.join(loaded)}")
+
+    def _persist_camp_pos_to_profile(self, camp_key: str, pos: tuple[int, int]) -> None:
+        """Save a verified camp coordinate back to self.current_profile and disk."""
+        prof = getattr(self, "current_profile", None)
+        if prof is None:
+            return
+        zh_name = self._CAMP_PATTERNS[camp_key][1]
+        prof.set_building_primary(zh_name, pos)
+        self.profile_store.save_profile(prof)
+
     def task_train_troops(self) -> int:
         """Auto-train in Barracks / Archery Range / Stable / Siege Workshop (lower priority than upgrades)."""
         self._set_task("自动造兵")
@@ -3334,6 +3390,7 @@ class RoKTaskBot:
         self._camera_panned_train = False
         started = 0
         pending = list(wanted)
+        self._sync_camp_pos_from_profile()
         self._dismiss_popups_safely(2)
         self._ensure_home_city()
 
@@ -3355,6 +3412,8 @@ class RoKTaskBot:
             if key is None or title is None:
                 return None
             self._camp_pos[key] = pos
+            self._camp_miss_count[key] = 0
+            self._persist_camp_pos_to_profile(key, pos)
             if key not in pending:
                 return key
             res = self._train_selected_camp(key, frame, title, pos)
@@ -3374,15 +3433,24 @@ class RoKTaskBot:
                     self._recenter_home_city()
                     self._camera_panned_train = False
                 self._ensure_home_city()
-                if _try_at(pos, key) != key:
-                    self._camp_pos.pop(key, None)
+                matched = _try_at(pos, key)
+                if matched != key:
+                    misses = self._camp_miss_count.get(key, 0) + 1
+                    self._camp_miss_count[key] = misses
+                    zh = self._CAMP_PATTERNS[key][1]
+                    if misses >= 3:
+                        self._log("WARN", f"[自动造兵] {zh} 档案坐标 {pos} 连续 {misses} 次未命中，移除待重新定位。")
+                        self._camp_pos.pop(key, None)
+                    else:
+                        self._log("WARN", f"[自动造兵] {zh} 坐标 {pos} 本次未识别成功（第 {misses}/3 次），保留档案坐标并跳过本轮。")
+                        pending.remove(key)  # 本轮不再盲扫，保留坐标供下轮重试
             except _BotAborted:
                 raise
             except Exception as exc:
                 self._log("WARN", f"[自动造兵] {self._CAMP_PATTERNS[key][1]} 执行异常（{exc}），已跳过并继续下一个。")
                 self._recover_between_tasks("自动造兵")
 
-        if pending:
+        if pending and not self._train_scan_done_once:
             pts = self._build_city_scan_points(exclude_positions=list(self._camp_pos.values()))
             if pts:
                 off = self._train_scan_cursor % len(pts)
@@ -3406,6 +3474,10 @@ class RoKTaskBot:
                     except Exception as exc:
                         self._log("WARN", f"[自动造兵] 巡检点 ({pt[0]}, {pt[1]}) 异常（{exc}），已跳过。")
                         self._recover_between_tasks("自动造兵")
+            self._train_scan_done_once = True
+        elif pending:
+            missing_names = "、".join(self._CAMP_PATTERNS[k][1] for k in pending)
+            self._log("INFO", f"[自动造兵] 未定位兵营（{missing_names}）已完成过首轮巡检，本轮跳过盲扫。")
 
         if getattr(self, "_camera_panned_train", False):
             self._recenter_home_city()
@@ -3573,7 +3645,7 @@ class RoKTaskBot:
         return out
 
     def task_city_collect(self) -> int:
-        """Collect each in-city resource building type once (Farm / Lumber Mill / Quarry / Goldmine)."""
+        """Collect one building of each resource type without repeatedly tapping non-resource buildings."""
         self._set_task("城内采集")
         self._log("INFO", ">>> 开始任务：城内采集（每种资源建筑仅点击一次）")
         self._ensure_home_city()
@@ -3582,7 +3654,10 @@ class RoKTaskBot:
         collected_keys: set[str] = set()
         known_pos = self._load_profile_resource_positions()
 
-        # 1) Fast path: tap cached/profile coordinates first
+        # Default target types: only require gold when a Goldmine is already known/recorded
+        target_keys = ("food", "wood", "stone", "gold") if "gold" in known_pos else ("food", "wood", "stone")
+
+        # 1) Direct path: tap ONLY pinned/cached resource building coordinates (zero non-resource taps)
         for key, pt in list(known_pos.items()):
             if key in collected_keys:
                 continue
@@ -3594,13 +3669,16 @@ class RoKTaskBot:
                 if self._collect_selected_resource(key, title, frame):
                     collected_keys.add(key)
             else:
+                self._log("WARN", f"[城内采集] 缓存坐标 {pt} 未识别为【{self._CITY_RES_PATTERNS[key][1]}】，已忽略。")
+                self._city_resource_pos.pop(key, None)
                 self._dismiss_popups_safely(1)
 
-        # 2) Scan visible 22-point city grid for any resource type not yet collected
-        target_keys = ("food", "wood", "stone", "gold")
-        if len(collected_keys) < len(target_keys):
+        # 2) One-time discovery scan ONLY if we haven't scanned once yet and some target types are still missing
+        missing_keys = [k for k in target_keys if k not in collected_keys]
+        if missing_keys and not self._city_collect_scanned_once:
+            self._log("INFO", f"[城内采集] 首次定位缺失资源建筑：{missing_keys}（定位完成后不再盲扫）")
             for x, y in self._build_city_scan_points():
-                if len(collected_keys) >= len(target_keys):
+                if all(k in collected_keys for k in target_keys):
                     break
                 self._check_control()
                 if self._blocked_overlap(self._capture(), (x, y, 40, 40)) > 0.5:
@@ -3610,19 +3688,26 @@ class RoKTaskBot:
                 det_key, title = self._identify_city_resource(frame)
                 if det_key is not None and title is not None:
                     self._city_resource_pos.setdefault(det_key, (x, y))
+                    prof = getattr(self, "current_profile", None)
+                    if prof is not None:
+                        prof.record_building(self._CITY_RES_PATTERNS[det_key][1], (x, y))
                     if det_key not in collected_keys:
                         if self._collect_selected_resource(det_key, title, frame):
                             collected_keys.add(det_key)
                             continue
-                    # Already collected this type — dismiss selection cleanly
                     self._tap_ref(640, 600, wait_after=0.2)
                 else:
                     self._dismiss_popups_safely(1)
+            self._city_collect_scanned_once = True
+            prof = getattr(self, "current_profile", None)
+            if prof is not None:
+                self.profile_store.save_profile(prof)
 
         self._last_city_collect_ts = time.monotonic()
         self._log(
             "INFO",
-            f"[城内采集] 本次共采集 {len(collected_keys)} 类资源（下次在 {self.config.city_collect_interval_minutes:g} 分钟后）。",
+            f"[城内采集] 本次共采集 {len(collected_keys)} 类资源"
+            f"（下次在 {self.config.city_collect_interval_minutes:g} 分钟后）。",
         )
         return len(collected_keys)
 
@@ -3732,6 +3817,34 @@ class RoKTaskBot:
             if pt is not None:
                 self._camp_pos[camp_key] = pt
 
+    def _reset_profile_runtime_caches(self) -> None:
+        """Clear all building-coordinate runtime caches when switching Governor profiles."""
+        self._camp_pos.clear()
+        self._camp_miss_count.clear()
+        self._train_scan_done_once = False
+        self._city_resource_pos.clear()
+        self._city_collect_scanned_once = False
+        self._last_city_collect_ts = 0.0
+        self._ring_anchor = None
+
+    def _get_effective_academy_pos(self) -> Optional[tuple[int, int]]:
+        """Prefer current Governor profile's Academy coordinate; fallback to global config."""
+        prof = getattr(self, "current_profile", None)
+        if prof is not None:
+            if prof.tech_academy_pos is not None and len(prof.tech_academy_pos) == 2:
+                return (int(prof.tech_academy_pos[0]), int(prof.tech_academy_pos[1]))
+            pt = prof.first_pos("学院")
+            if pt is not None:
+                return pt
+        return self.config.tech_academy_pos
+
+    def _get_effective_upgrade_positions(self) -> list[tuple[int, int]]:
+        """Prefer current Governor profile's pinned upgrade positions; fallback to global config."""
+        prof = getattr(self, "current_profile", None)
+        if prof is not None and prof.upgrade_building_positions:
+            return [(int(p[0]), int(p[1])) for p in prof.upgrade_building_positions if len(p) == 2]
+        return self.config.effective_upgrade_positions()
+
     def task_identify_governor_profile(self) -> Optional[GovernorProfile]:
         self._set_task("识别执政官档案")
         self._ensure_home_city()
@@ -3748,6 +3861,11 @@ class RoKTaskBot:
             return None
         profile, is_new = self.profile_store.get_or_create(gov_id, gov_name, alliance)
         self.profile_store.save_profile(profile)
+        prev_key = self.current_profile.key if self.current_profile is not None else None
+        if prev_key != profile.key:
+            self._reset_profile_runtime_caches()
+            if prev_key is not None:
+                self._log("INFO", f"[档案切换] 检测到切换执政官 ({prev_key} → {profile.key})，已清空上一角色建筑缓存。")
         self.current_profile = profile
         self._apply_profile_building_hints(profile)
         self._log(

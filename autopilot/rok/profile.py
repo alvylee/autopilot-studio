@@ -15,6 +15,8 @@ class GovernorProfile:
     alliance: str = ""
     # 建筑名 -> [[x, y], ...] (1280x720 参考坐标；使用列表兼容多座同类建筑如农场/伐木场)
     buildings: dict[str, list[list[int]]] = field(default_factory=dict)
+    tech_academy_pos: Optional[list[int]] = None
+    upgrade_building_positions: list[list[int]] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
 
     def has_buildings(self) -> bool:
@@ -56,6 +58,8 @@ class GovernorProfile:
             "name": self.name,
             "alliance": self.alliance,
             "buildings": self.buildings,
+            "tech_academy_pos": self.tech_academy_pos,
+            "upgrade_building_positions": self.upgrade_building_positions,
             "updated_at": self.updated_at,
         }
 
@@ -67,6 +71,14 @@ class GovernorProfile:
             name=str(data.get("name", "")),
             alliance=str(data.get("alliance", "")),
             buildings=dict(data.get("buildings") or {}),
+            tech_academy_pos=list(data["tech_academy_pos"])
+            if isinstance(data.get("tech_academy_pos"), list) and len(data["tech_academy_pos"]) == 2
+            else None,
+            upgrade_building_positions=[
+                [int(p[0]), int(p[1])]
+                for p in (data.get("upgrade_building_positions") or [])
+                if isinstance(p, list) and len(p) == 2
+            ],
             updated_at=float(data.get("updated_at") or time.time()),
         )
 

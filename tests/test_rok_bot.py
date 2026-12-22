@@ -1660,3 +1660,84 @@ def test_locate_city_collect_hex_requires_two_hexes() -> None:
         return_value=[(568, 497, 102, 110), (833, 498, 102, 110)]
     )
     assert bot._locate_city_collect_hex(frame, title) == (833, 498, 102, 110)
+
+
+def test_train_troops_loads_profile_positions_and_skips_scan(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(
+        driver,
+        RoKConfig(
+            enable_train=True,
+            train_camps=("barracks", "siege"),
+            profiles_path=str(tmp_path / "profiles.json"),
+        ),
+    )
+    prof, _ = bot.profile_store.get_or_create("240354443", "执政官240354443", "")
+    prof.set_building_primary("兵营", (400, 320))
+    prof.set_building_primary("攻城武器厂", (860, 260))
+    bot.profile_store.save_profile(prof)
+    bot.current_profile = prof
+
+    bot._ensure_home_city = MagicMock()
+    bot._dismiss_popups_safely = MagicMock()
+    bot._build_city_scan_points = MagicMock(return_value=[(100, 100)])
+    # Simulate OCR failure at barracks (must NOT pop saved coord or trigger 22-pt scan)
+    bot._tap_ref = MagicMock()
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot.detect_gui_state = MagicMock(return_value=("HOME", None))
+    bot._find_pale_blue_hexes = MagicMock(return_value=[])
+
+    bot.task_train_troops()
+
+    assert bot._camp_pos["barracks"] == (400, 320)
+    assert bot._camp_pos["siege"] == (860, 260)
+    assert bot._camp_miss_count["barracks"] == 1
+    assert bot._build_city_scan_points.call_count == 0
+
+
+def test_network_disconnect_clicks_confirm_button_not_body_text() -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Body sentence mentions "重新连接" at y=380; actual button "确定" is at y=482
+    items = [
+        MatchResult(found=True, rect=Rect(540, 220, 200, 40), confidence=0.98, text="网络已断开"),
+        MatchResult(found=True, rect=Rect(470, 355, 340, 40), confidence=0.97, text="请点击确定重新连接。"),
+        MatchResult(found=True, rect=Rect(580, 462, 120, 40), confidence=0.98, text="确定"),
+    ]
+    bot._sleep = MagicMock()
+
+    bot._check_safety_guards(frame, items=items)
+
+    driver.tap.assert_called_once()
+    tx, ty = driver.tap.call_args.args[:2]
+    # Must click "确定" button around y=482, NOT the body text at y=375!
+    assert ty >= 450 and abs(tx - 640) <= 20
+
+
+def test_city_collect_does_not_rescan_after_first_pass() -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._ensure_home_city = MagicMock()
+    bot._recenter_home_city = MagicMock()
+    bot._build_city_scan_points = MagicMock(return_value=[(400, 300), (500, 300)])
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._blocked_overlap = MagicMock(return_value=0.0)
+    bot._identify_city_resource = MagicMock(return_value=(None, None))
+    bot._dismiss_popups_safely = MagicMock()
+
+    bot.task_city_collect()
+    assert bot._build_city_scan_points.call_count == 1
+    assert bot._city_collect_scanned_once is True
+
+    # Second run 30 minutes later must NOT blindly sweep 22 grid points again
+    bot.task_city_collect()
+    assert bot._build_city_scan_points.call_count == 1

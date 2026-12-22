@@ -106,3 +106,45 @@ def test_identify_and_scan_buildings_populates_camp_hints(tmp_path: Path) -> Non
     assert added == 1
     assert bot._camp_pos["barracks"] == (520, 310)
     assert bot.profile_store.get_or_create("123456789", "测试领主")[0].first_pos("兵营") == (520, 310)
+
+
+def test_switching_profile_clears_runtime_caches_and_isolates_coords(tmp_path: Path) -> None:
+    driver = MagicMock()
+    driver.is_connected = True
+    store_path = str(tmp_path / "profiles.json")
+    bot = RoKTaskBot(driver, RoKConfig(profiles_path=store_path, tech_academy_pos=(999, 999)))
+
+    # Governor A
+    prof_a, _ = bot.profile_store.get_or_create("111111111", "执政官A", "")
+    prof_a.set_building_primary("兵营", (300, 260))
+    prof_a.tech_academy_pos = [420, 240]
+    prof_a.upgrade_building_positions = [[500, 300]]
+    bot.profile_store.save_profile(prof_a)
+
+    # Governor B (completely different city layout)
+    prof_b, _ = bot.profile_store.get_or_create("222222222", "执政官B", "")
+    prof_b.set_building_primary("兵营", (880, 460))
+    prof_b.tech_academy_pos = [760, 320]
+    prof_b.upgrade_building_positions = [[680, 420]]
+    bot.profile_store.save_profile(prof_b)
+
+    # Load A -> simulate populated runtime caches
+    bot.current_profile = prof_a
+    bot._camp_pos["barracks"] = (300, 260)
+    bot._city_resource_pos["food"] = (400, 400)
+    bot._train_scan_done_once = True
+    bot._city_collect_scanned_once = True
+    bot._last_city_collect_ts = 12345.0
+
+    # Switch to B -> verify caches reset and coords isolated
+    bot._reset_profile_runtime_caches()
+    bot.current_profile = prof_b
+    bot._apply_profile_building_hints(prof_b)
+
+    assert bot._camp_pos == {"barracks": (880, 460)}
+    assert bot._city_resource_pos == {}
+    assert bot._train_scan_done_once is False
+    assert bot._city_collect_scanned_once is False
+    assert bot._last_city_collect_ts == 0.0
+    assert bot._get_effective_academy_pos() == (760, 320)
+    assert bot._get_effective_upgrade_positions() == [(680, 420)]
