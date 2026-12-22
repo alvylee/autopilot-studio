@@ -15,18 +15,67 @@ class GovernorProfile:
     alliance: str = ""
     # 建筑名 -> [[x, y], ...] (1280x720 参考坐标；使用列表兼容多座同类建筑如农场/伐木场)
     buildings: dict[str, list[list[int]]] = field(default_factory=dict)
+    # 建筑名 -> [{"view": "south", "x": 520, "y": 340, "dx": 0, "dy": 210, "zoom": 0}, ...]
+    building_anchors: dict[str, list[dict]] = field(default_factory=dict)
     tech_academy_pos: Optional[list[int]] = None
     upgrade_building_positions: list[list[int]] = field(default_factory=list)
     updated_at: float = field(default_factory=time.time)
 
     def has_buildings(self) -> bool:
-        return bool(self.buildings)
+        return bool(self.buildings) or bool(self.building_anchors)
 
     def first_pos(self, building_name: str) -> Optional[tuple[int, int]]:
         pts = self.buildings.get(building_name)
         if not pts:
             return None
         return (int(pts[0][0]), int(pts[0][1]))
+
+    def record_building_anchor(
+        self,
+        name: str,
+        x: int,
+        y: int,
+        view: str = "center",
+        cam_dx: float = 0.0,
+        cam_dy: float = 0.0,
+        zoom: int = 0,
+        dedupe_px: int = 55,
+    ) -> bool:
+        clean = name.strip()
+        if not clean:
+            return False
+        entry = {
+            "view": view,
+            "x": int(x),
+            "y": int(y),
+            "dx": round(float(cam_dx), 1),
+            "dy": round(float(cam_dy), 1),
+            "zoom": int(zoom),
+        }
+        # Compare in canonical center-frame world space so same building seen from 2 views dedupes cleanly
+        wx, wy = int(x) - cam_dx, int(y) - cam_dy
+        arr = self.building_anchors.setdefault(clean, [])
+        for old in arr:
+            owx = old.get("x", 0) - old.get("dx", 0.0)
+            owy = old.get("y", 0) - old.get("dy", 0.0)
+            if abs(owx - wx) <= dedupe_px and abs(owy - wy) <= dedupe_px:
+                return False
+        arr.append(entry)
+        # Keep legacy buildings synced when in center view
+        if view == "center":
+            self.record_building(clean, (x, y), dedupe_px=dedupe_px)
+        self.updated_at = time.time()
+        return True
+
+    def first_anchor(self, building_name: str) -> Optional[dict]:
+        """Return first anchor dict; transparently wraps legacy [x, y] as view='center'."""
+        arr = self.building_anchors.get(building_name)
+        if arr:
+            return dict(arr[0])
+        pt = self.first_pos(building_name)
+        if pt is not None:
+            return {"view": "center", "x": pt[0], "y": pt[1], "dx": 0.0, "dy": 0.0, "zoom": 0}
+        return None
 
     def record_building(self, name: str, pos: tuple[int, int], dedupe_px: int = 55) -> bool:
         clean = name.strip()
@@ -58,6 +107,7 @@ class GovernorProfile:
             "name": self.name,
             "alliance": self.alliance,
             "buildings": self.buildings,
+            "building_anchors": self.building_anchors,
             "tech_academy_pos": self.tech_academy_pos,
             "upgrade_building_positions": self.upgrade_building_positions,
             "updated_at": self.updated_at,
@@ -71,6 +121,7 @@ class GovernorProfile:
             name=str(data.get("name", "")),
             alliance=str(data.get("alliance", "")),
             buildings=dict(data.get("buildings") or {}),
+            building_anchors=dict(data.get("building_anchors") or {}),
             tech_academy_pos=list(data["tech_academy_pos"])
             if isinstance(data.get("tech_academy_pos"), list) and len(data["tech_academy_pos"]) == 2
             else None,

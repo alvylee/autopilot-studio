@@ -59,6 +59,10 @@ class DeviceDriver(abc.ABC):
     ) -> None:
         """Swipe/drag from (x1, y1) to (x2, y2)."""
 
+    def zoom(self, direction: str = "out", steps: int = 1) -> bool:
+        """Optional camera zoom ('in' or 'out'). Returns True if supported and executed."""
+        return False
+
     @abc.abstractmethod
     def input_text(self, text: str) -> None:
         """Type text into the currently focused field."""
@@ -90,9 +94,12 @@ class DeviceDriver(abc.ABC):
 
     @staticmethod
     def apply_jitter(x: int, y: int, jitter: int) -> tuple[int, int]:
-        """Apply random [-jitter, +jitter] offset for more human-like clicks."""
+        """Apply truncated 2D Gaussian offset (human-like: clustered near center, bounded)."""
         if jitter <= 0:
             return (int(x), int(y))
-        rx = max(0, int(x) + random.randint(-jitter, jitter))
-        ry = max(0, int(y) + random.randint(-jitter, jitter))
+        sigma = max(1.0, float(jitter) / 2.2)
+        dx = int(round(max(-jitter, min(jitter, random.gauss(0.0, sigma)))))
+        dy = int(round(max(-jitter, min(jitter, random.gauss(0.0, sigma)))))
+        rx = max(0, int(x) + dx)
+        ry = max(0, int(y) + dy)
         return (rx, ry)

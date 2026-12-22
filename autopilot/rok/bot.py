@@ -11,6 +11,7 @@ Combines:
 
 from __future__ import annotations
 
+import random
 import re
 import threading
 import time
@@ -63,6 +64,16 @@ POS_SUBPAGE_BACK_LEFT = (42, 39)
 ROI_SUBPAGE_BACK_BTN = (8, 8, 72, 66)
 ROI_APPEARANCE_LEFT = (120, 120, 260, 560)
 ROI_APPEARANCE_RIGHT = (860, 100, 320, 220)
+# Canonical city camera viewpoints: view_name -> (x1, y1, x2, y2, duration_ms)
+# NOTE: Finger drags UP (y2 < y1) move camera SOUTH (lifts bottom buildings above chat bar).
+CITY_CAMERA_SWIPES: dict[str, Optional[tuple[int, int, int, int, int]]] = {
+    "center": None,
+    "south": (640, 480, 640, 220, 450),   # Expose lower buildings (Archery, Lumber Mill, Quarry)
+    "north": (640, 220, 640, 480, 450),   # Expose upper buildings (Academy, behind City Hall)
+    "west": (420, 360, 740, 360, 450),    # Expose left side
+    "east": (740, 360, 420, 360, 450),    # Expose right side (Stable, Siege Workshop)
+}
+CITY_SCAN_VIEWS: tuple[str, ...] = ("center", "south", "north", "east")
 # Proven button fallback positions (used only after confirming the expected panel is open)
 POS_FALLBACK_GATHER = (950, 500)
 POS_FALLBACK_NEW_TROOPS = (1010, 145)
@@ -122,6 +133,9 @@ class RoKConfig:
 
     enable_city_collect: bool = True
     city_collect_interval_minutes: float = 30.0
+
+    enable_end_of_cycle_recheck: bool = True
+    end_of_cycle_recheck_max_passes: int = 1
 
     loop_forever: bool = True
     break_minutes: float = 2.0
@@ -192,6 +206,10 @@ class RoKTaskBot:
         self._city_collect_scanned_once: bool = False
         self._train_scan_done_once: bool = False
         self._camp_miss_count: dict[str, int] = {}
+        self._current_city_view: str = "center"
+        self._current_cam_offset: tuple[float, float] = (0.0, 0.0)
+        self._current_zoom_steps: int = 0
+        self._center_ref_gray: Optional[np.ndarray] = None
 
     # --- Lifecycle controls ---
 
@@ -267,11 +285,13 @@ class RoKTaskBot:
             max(1, int(round(roi_1280[3] * sy))),
         )
 
-    def _tap_ref(self, x: int, y: int, wait_after: float = 0.8, jitter: int = 4) -> tuple[int, int]:
+    def _tap_ref(self, x: int, y: int, wait_after: float = 0.8, jitter: int = 6) -> tuple[int, int]:
         frame = self._capture()
         tx, ty = self._scale_pt(frame, x, y)
         res = self.driver.tap(tx, ty, jitter=jitter)
-        self._sleep(wait_after)
+        if wait_after > 0:
+            w_sec = max(0.05, wait_after * random.uniform(0.88, 1.12))
+            self._sleep(w_sec)
         return res
 
     # --- Template matching (with automatic 1280x720 -> current resolution scaling) ---
@@ -3183,6 +3203,85 @@ class RoKTaskBot:
         (1180, 105, 100, 340),
     )
 
+    def _find_idle_zzz_bubbles(
+        self, frame: np.ndarray, roi_1280: tuple[int, int, int, int] = (150, 110, 1010, 500)
+    ) -> list[tuple[int, int]]:
+        """Detect diagonal white 'Z z' idle-camp animation pairs in Home City.
+
+        Returns list of clickable building target points (cx, cy) shifted slightly down-left
+        below each detected 'Z z' pair (in frame pixel coordinates).
+        """
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return []
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        roi = self._scale_roi(frame, roi_1280)
+        rx, ry, rw, rh = roi.x, roi.y, roi.w, roi.h
+        crop = frame[ry : ry + rh, rx : rx + rw]
+        if crop.size == 0:
+            return []
+
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        # Measured on real MuMu 12 screenshot: V up to 255, S <= 60, bright soft-edged white
+        mask = cv2.inRange(hsv, (0, 0, 175), (180, 60, 255))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        glyphs: list[tuple[float, float, int, int, float]] = []
+        for c in contours:
+            x, y, bw, bh = cv2.boundingRect(c)
+            area = cv2.contourArea(c)
+            if not (5 * sx <= bw <= 26 * sx and 7 * sy <= bh <= 28 * sy):
+                continue
+            if not (18 * sx * sy <= area <= 220 * sx * sy):
+                continue
+            cx = rx + x + bw * 0.5
+            cy = ry + y + bh * 0.5
+            glyphs.append((cx, cy, bw, bh, area))
+
+        clusters: list[tuple[int, int]] = []
+        used: set[int] = set()
+        for i in range(len(glyphs)):
+            if i in used:
+                continue
+            ax, ay = glyphs[i][0], glyphs[i][1]
+            for j in range(i + 1, len(glyphs)):
+                if j in used:
+                    continue
+                bx, by = glyphs[j][0], glyphs[j][1]
+                # Ensure l = lower-left glyph, u = upper-right glyph
+                lx, ly, ux, uy = (ax, ay, bx, by) if ay > by else (bx, by, ax, ay)
+                dx = ux - lx
+                dy = uy - ly  # negative (u is above l)
+                if (6 * sx <= dx <= 34 * sx) and (-32 * sy <= dy <= -4 * sy):
+                    mid_x = (lx + ux) * 0.5
+                    mid_y = (ly + uy) * 0.5
+                    # Tap the camp building directly below-left of its floating Zzz
+                    tap_x = int(round(mid_x - 10 * sx))
+                    tap_y = int(round(mid_y + 55 * sy))
+                    # Deduplicate nearby hits
+                    if not any(abs(tx - tap_x) < 60 * sx and abs(ty - tap_y) < 60 * sy for tx, ty in clusters):
+                        clusters.append((tap_x, tap_y))
+                    used.add(i)
+                    used.add(j)
+                    break
+
+        return clusters
+
+    def _detect_idle_zzz_multiframe(self, frames: int = 2, interval: float = 0.4) -> list[tuple[int, int]]:
+        """Sample multiple frames so animated fading 'Zzz' glyphs are never missed."""
+        all_pts: list[tuple[int, int]] = []
+        for idx in range(max(1, frames)):
+            frame = self._capture()
+            pts = self._find_idle_zzz_bubbles(frame)
+            for tx, ty in pts:
+                if not any(abs(px - tx) < 60 and abs(py - ty) < 60 for px, py in all_pts):
+                    all_pts.append((tx, ty))
+            if idx + 1 < frames:
+                self._sleep(interval)
+        return all_pts
+
     def _find_pale_blue_hexes(self, frame: np.ndarray) -> list[tuple[int, int, int, int]]:
         """Pale-blue/white ring hexagons (Info + Train buttons), as (cx, cy, w, h) in frame pixels."""
         import cv2
@@ -3422,6 +3521,23 @@ class RoKTaskBot:
             if res == "started":
                 started += 1
             return key
+
+        # Fast path: prioritize any camp currently showing floating 'Zzz' idle animation
+        zzz_pts = self._detect_idle_zzz_multiframe(frames=2, interval=0.4)
+        if zzz_pts:
+            self._log("INFO", f"[自动造兵] 检测到 {len(zzz_pts)} 处空闲兵营 [Zzz] 动画，优先点击造兵...")
+            for zpt in zzz_pts:
+                if not pending:
+                    break
+                self._check_control()
+                f0 = self._capture()
+                fh, fw = f0.shape[:2]
+                rx, ry = int(round(zpt[0] * REF_W / fw)), int(round(zpt[1] * REF_H / fh))
+                if self._blocked_overlap(f0, (zpt[0], zpt[1], 40, 40)) > 0.5:
+                    continue
+                _try_at((rx, ry), None)
+                if pending:
+                    self._dismiss_popups_safely(1)
 
         for key in list(pending):
             pos = self._camp_pos.get(key)
@@ -3826,6 +3942,90 @@ class RoKTaskBot:
         self._city_collect_scanned_once = False
         self._last_city_collect_ts = 0.0
         self._ring_anchor = None
+        self._current_city_view = "center"
+        self._current_cam_offset = (0.0, 0.0)
+        self._current_zoom_steps = 0
+        self._center_ref_gray = None
+
+    def _estimate_frame_shift(
+        self, ref_gray: np.ndarray, cur_frame: np.ndarray
+    ) -> Optional[tuple[float, float]]:
+        """Estimate pixel translation (dx, dy) from ref_gray -> cur_frame via cv2.phaseCorrelate.
+
+        Crops the central playfield (280..1000, 140..540) to ignore static HUD edges & chat bar.
+        """
+        import cv2
+
+        if ref_gray is None or cur_frame is None or cur_frame.ndim != 3:
+            return None
+        cur_gray = cv2.cvtColor(cur_frame, cv2.COLOR_BGR2GRAY)
+        h, w = cur_gray.shape[:2]
+        if ref_gray.shape != cur_gray.shape:
+            return None
+        x0, y0 = int(280 * w / REF_W), int(140 * h / REF_H)
+        x1, y1 = int(1000 * w / REF_W), int(540 * h / REF_H)
+        a = np.float32(ref_gray[y0:y1, x0:x1])
+        b = np.float32(cur_gray[y0:y1, x0:x1])
+        (dx, dy), response = cv2.phaseCorrelate(a, b)
+        if response < 0.08:
+            return None
+        # Convert to 1280x720 reference pixels
+        return (float(dx) * REF_W / w, float(dy) * REF_H / h)
+
+    def _move_city_camera_to(self, view: str, force_recenter: bool = False) -> tuple[float, float]:
+        """Move Home City camera to a canonical view with zero cumulative drift."""
+        import cv2
+
+        if view not in CITY_CAMERA_SWIPES:
+            view = "center"
+        if not force_recenter and self._current_city_view == view:
+            return self._current_cam_offset
+
+        # Always recenter via Home/Map toggle before panning to prevent cumulative swipe drift
+        self._recenter_home_city()
+        base_frame = self._capture()
+        if base_frame is not None and base_frame.ndim == 3:
+            self._center_ref_gray = cv2.cvtColor(base_frame, cv2.COLOR_BGR2GRAY)
+        self._current_city_view = "center"
+        self._current_cam_offset = (0.0, 0.0)
+        self._current_zoom_steps = 0
+
+        swipe_spec = CITY_CAMERA_SWIPES[view]
+        if swipe_spec is not None:
+            x1, y1, x2, y2, dur = swipe_spec
+            p1 = self._scale_pt(base_frame, x1, y1)
+            p2 = self._scale_pt(base_frame, x2, y2)
+            self.driver.swipe(p1[0], p1[1], p2[0], p2[1], duration_ms=dur)
+            self._sleep(0.7)
+            after = self._capture()
+            shift = self._estimate_frame_shift(self._center_ref_gray, after)
+            if shift is not None:
+                self._current_cam_offset = shift
+            else:
+                # Fallback to ideal requested swipe vector
+                self._current_cam_offset = (float(x2 - x1), float(y2 - y1))
+            self._current_city_view = view
+            self._log(
+                "INFO",
+                f"[镜头移动] 已切换视角至 {view}（实测位移 dx={self._current_cam_offset[0]:.0f}, dy={self._current_cam_offset[1]:.0f}）",
+            )
+        return self._current_cam_offset
+
+    def _tap_building_anchor(self, anchor: dict, wait_after: float = 0.6) -> tuple[int, int]:
+        """Switch to the recorded canonical view and tap the drift-compensated building coordinate."""
+        view = str(anchor.get("view") or "center")
+        target_x = float(anchor["x"])
+        target_y = float(anchor["y"])
+        rec_dx = float(anchor.get("dx", 0.0))
+        rec_dy = float(anchor.get("dy", 0.0))
+
+        cur_dx, cur_dy = self._move_city_camera_to(view)
+        # Compensate any difference between recorded camera shift and actual current shift
+        adj_x = int(round(target_x + (cur_dx - rec_dx)))
+        adj_y = int(round(target_y + (cur_dy - rec_dy)))
+        adj_x = max(80, min(REF_W - 80, adj_x))
+        adj_y = max(110, min(REF_H - 110, adj_y))
+        return self._tap_ref(adj_x, adj_y, wait_after=wait_after, jitter=3)
 
     def _get_effective_academy_pos(self) -> Optional[tuple[int, int]]:
         """Prefer current Governor profile's Academy coordinate; fallback to global config."""
@@ -3876,28 +4076,40 @@ class RoKTaskBot:
         return profile
 
     def task_scan_city_buildings(self) -> int:
-        """One-time safe scan of visible 22-point city grid to record building names & coords."""
+        """One-time safe multi-view scan of Home City to record building names & relative anchors."""
         if self.current_profile is None:
             return 0
         self._set_task("首次建档：扫描主城建筑")
         self._ensure_home_city()
         self._recenter_home_city()
+        if self.driver.zoom("out", steps=3):
+            self._current_zoom_steps = -3
+            self._sleep(0.5)
+            self._log("INFO", "[镜头缩放] 已拉远主城视野以便完整展示边缘建筑。")
         added = 0
-        for x, y in self._build_city_scan_points():
-            self._check_control()
-            if self._blocked_overlap(self._capture(), (x, y, 40, 40)) > 0.5:
-                continue
-            self._tap_ref(x, y, wait_after=0.55)
-            frame = self._capture()
-            name = self._read_selected_building_name(frame)
-            if name:
-                if self.current_profile.record_building(name, (x, y)):
-                    added += 1
-                    self._log("INFO", f"已记录建筑: {name} @ ({x}, {y})")
-                # 点主城下方安全空地取消选中，避免下次点到同一座建筑的按钮环
-                self._tap_ref(640, 600, wait_after=0.25)
-            else:
-                self._dismiss_popups_safely(1)
+        for view in CITY_SCAN_VIEWS:
+            cur_dx, cur_dy = self._move_city_camera_to(view)
+            for x, y in self._build_city_scan_points():
+                self._check_control()
+                if self._blocked_overlap(self._capture(), (x, y, 40, 40)) > 0.5:
+                    continue
+                self._tap_ref(x, y, wait_after=0.55)
+                frame = self._capture()
+                name = self._read_selected_building_name(frame)
+                if name:
+                    if self.current_profile.record_building_anchor(
+                        name, x, y, view=view, cam_dx=cur_dx, cam_dy=cur_dy, zoom=self._current_zoom_steps
+                    ):
+                        added += 1
+                        self._log(
+                            "INFO",
+                            f"已记录建筑: {name} @ view={view} ({x}, {y}) [offset=({cur_dx:.0f},{cur_dy:.0f})]",
+                        )
+                    # 点主城下方安全空地取消选中，避免下次点到同一座建筑的按钮环
+                    self._tap_ref(640, 600, wait_after=0.25)
+                else:
+                    self._dismiss_popups_safely(1)
+        self._move_city_camera_to("center")
         self.profile_store.save_profile(self.current_profile)
         self._apply_profile_building_hints(self.current_profile)
         self._log("SUCCESS", f"建筑扫描完成，新增记录 {added} 个位置。")
@@ -3937,6 +4149,74 @@ class RoKTaskBot:
             self._log("WARN", f"[{label}] 执行受阻或出错（{exc}），已跳过并继续执行下一个任务...")
             self._recover_between_tasks(label)
             return False, None
+
+    def _run_end_of_cycle_recheck(self) -> tuple[bool, list[str]]:
+        """Before ending a cycle, re-verify enabled tasks so newly freed queues never sit idle.
+
+        Returns (did_new_work, summary_parts).
+        """
+        recheck_parts: list[str] = []
+        did_work = False
+
+        self._check_control()
+        self._dismiss_popups_safely(2)
+        self._ensure_home_city()
+
+        # 1. Building upgrades
+        if self.config.enable_upgrade:
+            ok, upg_val = self._run_task_safely("终检-建筑升级", self.task_upgrade_building)
+            if ok and bool(upg_val):
+                did_work = True
+                recheck_parts.append(f"补升建筑{self.last_upgraded_count}座")
+
+        # 2. Tech research
+        if self.config.enable_tech:
+            ok, tech_val = self._run_task_safely("终检-科技研究", self.task_upgrade_tech)
+            if ok and bool(tech_val):
+                did_work = True
+                recheck_parts.append("补启科技")
+
+        # 3. Troop training (highlight if idle 'Zzz' animation is still visible on screen)
+        if self.config.enable_train:
+            zzz_idle = self._detect_idle_zzz_multiframe(frames=2, interval=0.4)
+            if zzz_idle:
+                self._log(
+                    "INFO",
+                    f"[终检-自动造兵] 主城仍检测到 {len(zzz_idle)} 处空闲 [Zzz] 动画，造兵尚未完成，立即补造...",
+                )
+            ok, tr_val = self._run_task_safely("终检-自动造兵", self.task_train_troops)
+            if ok and int(tr_val or 0) > 0:
+                did_work = True
+                recheck_parts.append(f"补造兵{int(tr_val)}处")
+
+        # 4. Alliance help request bubbles (often spawn right after starting upgrades/tech above)
+        if self.config.enable_alliance_request:
+            ok, req_val = self._run_task_safely("终检-联盟求助", self.task_request_alliance_help)
+            if ok and int(req_val or 0) > 0:
+                did_work = True
+                recheck_parts.append(f"补点求助{int(req_val)}次")
+
+        # 5. Gather check (only if march queue is still free)
+        if self.config.enable_gather:
+            try:
+                frame = self._capture()
+                is_full, _q_status = self._check_march_queue_status(frame, "[终检-野外采集]")
+                has_free_queue = not is_full
+            except Exception:
+                has_free_queue = True
+            if has_free_queue:
+                ok, g_val = self._run_task_safely("终检-野外采集", self.task_gather_resource)
+                if ok and int(g_val or 0) > 0:
+                    did_work = True
+                    recheck_parts.append(f"补派采集{int(g_val)}队")
+
+        # 6. Claim any quests completed by the actions above
+        if self.config.enable_quests and did_work:
+            ok, q_val = self._run_task_safely("终检-任务领取", self.task_claim_quests)
+            if ok and int(q_val or 0) > 0:
+                recheck_parts.append(f"补领任务{int(q_val)}项")
+
+        return did_work, recheck_parts
 
     def run(self, max_cycles: int = 0) -> bool:
         """Run all enabled tasks in sequence; a failing task never blocks subsequent tasks or future cycles."""
@@ -4057,6 +4337,21 @@ class RoKTaskBot:
                             any_action_succeeded = True
                     else:
                         summary_parts.append("打野蛮人: 已跳过(异常)")
+
+                # Pre-end verification pass: confirm no newly freed building/tech/train/gather queues remain
+                if self.config.enable_end_of_cycle_recheck and self.config.end_of_cycle_recheck_max_passes > 0:
+                    for r_idx in range(1, int(self.config.end_of_cycle_recheck_max_passes) + 1):
+                        self._check_control()
+                        self._set_task(f"本轮结束前终检 ({r_idx}/{self.config.end_of_cycle_recheck_max_passes})")
+                        self._log("INFO", f"[终检 {r_idx}] 正在确认是否有可升级建筑、可造兵或空闲队列...")
+                        did_new_work, r_parts = self._run_end_of_cycle_recheck()
+                        if did_new_work:
+                            any_action_succeeded = True
+                            summary_parts.extend(r_parts)
+                            self._log("SUCCESS", f"[终检 {r_idx}] 已补齐漏项：{'、'.join(r_parts)}")
+                        else:
+                            self._log("INFO", f"[终检 {r_idx}] 确认全部已勾选任务均已就绪/忙碌，准备结束本轮。")
+                            break
 
                 summary_str = " | ".join(summary_parts) if summary_parts else "无勾选任务"
                 if any_action_succeeded:

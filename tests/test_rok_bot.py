@@ -652,6 +652,9 @@ def test_run_skips_failing_tasks_and_continues_to_next_task(monkeypatch) -> None
             enable_upgrade=True,
             enable_gather=True,
             enable_barbarians=True,
+            enable_profile_sync=False,
+            enable_city_collect=False,
+            enable_end_of_cycle_recheck=False,
             loop_forever=False,
         ),
         callbacks=RoKCallbacks(on_log=lambda lvl, msg: logs.append((lvl, msg))),
@@ -1741,3 +1744,65 @@ def test_city_collect_does_not_rescan_after_first_pass() -> None:
     # Second run 30 minutes later must NOT blindly sweep 22 grid points again
     bot.task_city_collect()
     assert bot._build_city_scan_points.call_count == 1
+
+
+def test_apply_jitter_bounded_gaussian() -> None:
+    from autopilot.drivers.base import DeviceDriver
+
+    # jitter=0 -> exact coordinate
+    assert DeviceDriver.apply_jitter(500, 300, jitter=0) == (500, 300)
+
+    pts = [DeviceDriver.apply_jitter(500, 300, jitter=8) for _ in range(200)]
+    assert all(492 <= x <= 508 and 292 <= y <= 308 for x, y in pts)
+    assert len(set(pts)) > 10
+
+
+def test_find_idle_zzz_bubbles_detects_diagonal_pair() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.full((720, 1280, 3), (40, 100, 50), dtype=np.uint8)  # dark green grass BGR
+    # Draw two white diagonal 'Z' glyphs mimicking real Barracks Zzz
+    frame[356:371, 512:524] = (250, 250, 250)  # lower-left z
+    frame[340:355, 527:540] = (250, 250, 250)  # upper-right Z
+
+    pts = bot._find_idle_zzz_bubbles(frame)
+    assert len(pts) == 1
+    tx, ty = pts[0]
+    assert 490 <= tx <= 540 and 390 <= ty <= 430
+
+
+def test_end_of_cycle_recheck_runs_and_stops_when_idle() -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(
+        driver,
+        RoKConfig(
+            enable_upgrade=True,
+            enable_train=True,
+            enable_tech=False,
+            enable_gather=False,
+            enable_quests=False,
+            enable_alliance_help=False,
+            enable_alliance_request=False,
+            enable_profile_sync=False,
+            enable_city_collect=False,
+            enable_end_of_cycle_recheck=True,
+            end_of_cycle_recheck_max_passes=2,
+            loop_forever=False,
+        ),
+    )
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock()
+    bot._detect_idle_zzz_multiframe = MagicMock(return_value=[])
+    bot.last_upgraded_count = 0
+    bot.task_upgrade_building = MagicMock(return_value=False)
+    bot.task_train_troops = MagicMock(return_value=0)
+
+    bot.run(max_cycles=1)
+
+    # First pass + 1 recheck pass (stops immediately after recheck finds no new work)
+    assert bot.task_upgrade_building.call_count == 2
+    assert bot.task_train_troops.call_count == 2

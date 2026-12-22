@@ -99,9 +99,11 @@ def test_identify_and_scan_buildings_populates_camp_hints(tmp_path: Path) -> Non
     assert prof.key == "id:123456789"
     assert prof.has_buildings() is False
 
+    driver.zoom = MagicMock(return_value=False)
+    bot._move_city_camera_to = MagicMock(return_value=(0.0, 0.0))
     bot._build_city_scan_points = MagicMock(return_value=[(520, 310), (700, 310)])
     bot._blocked_overlap = MagicMock(return_value=0.0)
-    bot._read_selected_building_name = MagicMock(side_effect=["兵营", None])
+    bot._read_selected_building_name = MagicMock(side_effect=["兵营"] + [None] * 10)
     added = bot.task_scan_city_buildings()
     assert added == 1
     assert bot._camp_pos["barracks"] == (520, 310)
@@ -148,3 +150,21 @@ def test_switching_profile_clears_runtime_caches_and_isolates_coords(tmp_path: P
     assert bot._last_city_collect_ts == 0.0
     assert bot._get_effective_academy_pos() == (760, 320)
     assert bot._get_effective_upgrade_positions() == [(680, 420)]
+
+
+def test_building_anchor_dedupes_across_views_and_compensates_drift(tmp_path: Path) -> None:
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig(profiles_path=str(tmp_path / "profiles.json")))
+    prof, _ = bot.profile_store.get_or_create("240354443", "执政官240354443", "")
+
+    # Same building (Quarry) observed in center at (640, 580) and after panning south (dy=-240) at (640, 340)
+    assert prof.record_building_anchor("采石场", 640, 580, view="center", cam_dx=0.0, cam_dy=0.0) is True
+    assert prof.record_building_anchor("采石场", 640, 340, view="south", cam_dx=0.0, cam_dy=-240.0) is False
+
+    # Drift compensation: if actual south swipe shifted -260px instead of -240px, tap shifts -20px in y
+    bot._move_city_camera_to = MagicMock(return_value=(0.0, -260.0))
+    bot._tap_ref = MagicMock(return_value=(640, 320))
+    anchor = {"view": "south", "x": 640, "y": 340, "dx": 0.0, "dy": -240.0, "zoom": 0}
+    bot._tap_building_anchor(anchor)
+    assert bot._tap_ref.call_args.args[:2] == (640, 320)
