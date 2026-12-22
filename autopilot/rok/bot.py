@@ -60,7 +60,7 @@ ROI_MODAL_CLOSE_X = (860, 10, 410, 210)
 ROI_MENU_CORNER = (1130, 550, 150, 170)
 ROI_SEARCH_PANEL = (110, 320, 1060, 380)
 ROI_NODE_ACTION = (140, 180, 1080, 500)
-ROI_MARCH_QUEUE_BAR = (1140, 80, 140, 260)
+ROI_MARCH_QUEUE_BAR = (1100, 80, 180, 340)
 ROI_NEW_TROOPS = (700, 70, 560, 380)
 ROI_MARCH_BTN = (680, 460, 580, 250)
 ROI_MODAL_CENTER = (200, 70, 880, 540)
@@ -619,6 +619,34 @@ class RoKTaskBot:
             return False
         return False
 
+    def _ensure_world_map(self) -> bool:
+        """Reliably switch to the World Map HUD without opening the Search panel yet."""
+        for _ in range(4):
+            frame = self._capture()
+            if self._is_search_panel_open(frame):
+                return True
+            state, hit = self.detect_gui_state(frame)
+            if state == "VERIFICATION" and hit is not None:
+                self._trigger_verification_pause(frame, hit)
+                continue
+            if state == "WINDOW" and hit is not None and hit.center is not None:
+                self.driver.tap(hit.center[0], hit.center[1], jitter=3)
+                self._sleep(0.6)
+                continue
+            if state == "MAP":
+                return True
+            if state == "HOME":
+                self._log("INFO", "检测到当前在主城，正在切换至野外大地图...")
+                if hit is not None and hit.center is not None:
+                    self.driver.tap(hit.center[0], hit.center[1], jitter=4)
+                    self._sleep(2.0)
+                else:
+                    self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
+                continue
+            self._dismiss_popups_safely(1)
+            return False
+        return False
+
     def _ensure_world_map_search_open(self) -> bool:
         """Ensure we are on World Map and open the Search panel cleanly."""
         for _ in range(4):
@@ -942,17 +970,95 @@ class RoKTaskBot:
                     return mins * 60 + secs
         return None
 
-    def _read_march_queue_count(self, frame: np.ndarray) -> Optional[tuple[int, int]]:
-        """Read right-side march queue indicator (e.g. '2/2', '3/5') via OCR, inspired by OSROKBOT."""
-        items = self._ocr_items(frame, roi_1280=ROI_MARCH_QUEUE_BAR, min_conf=0.35)
-        for it in items:
-            norm = self._normalize_ocr_text(it.text)
-            m = re.search(r"(?<!\d)(\d)\s*/\s*(\d)(?!\d)", norm)
-            if m:
-                curr, max_q = int(m.group(1)), int(m.group(2))
-                if 1 <= max_q <= 7 and 0 <= curr <= max_q:
-                    return curr, max_q
+    @classmethod
+    def _parse_march_queue_fraction(cls, text: str) -> Optional[tuple[int, int]]:
+        """Parse right-side march queue count like '1/2', '2/2', '3/3', '4/4', '5/5' (tolerant of OCR quirks)."""
+        norm = cls._normalize_ocr_text(text).replace("／", "/").replace("\\", "/")
+        if not norm or ":" in norm or "：" in norm or "%" in norm:
+            return None
+        # Primary: clean slash/backslash separator with optional OCR misreads ('I'/'l'->'1', 'O'/'o'->'0')
+        m = re.search(r"(?<![\dA-Za-z])([0-7IlOo])\s*/\s*([1-7Il])(?![\dA-Za-z])", norm)
+        if not m:
+            # Secondary: pipe separator strictly between digits (e.g. '2|2', '1|3')
+            m = re.search(r"(?<!\d)([0-7])\s*\|\s*([1-7])(?!\d)", norm)
+        if not m:
+            return None
+
+        def _to_digit(ch: str) -> int:
+            if ch in ("I", "l"):
+                return 1
+            if ch in ("O", "o"):
+                return 0
+            return int(ch)
+
+        curr, max_q = _to_digit(m.group(1)), _to_digit(m.group(2))
+        if 1 <= max_q <= 7 and 0 <= curr <= max_q:
+            return curr, max_q
         return None
+
+    def _read_march_queue_count(self, frame: np.ndarray) -> Optional[tuple[int, int]]:
+        """Read right-side march queue indicator (e.g. '1/2', '2/2', '3/3', '4/4', '5/5') via OCR + 2.5x upscale fallback."""
+        items = self._ocr_items(frame, roi_1280=ROI_MARCH_QUEUE_BAR, min_conf=0.28)
+        for it in items:
+            parsed = self._parse_march_queue_fraction(it.text)
+            if parsed is not None:
+                return parsed
+
+        # Secondary pass: upscale the small right-side queue pill 2.5x so tiny white HUD digits read accurately
+        if frame is not None and frame.ndim == 3:
+            import cv2
+
+            h, w = frame.shape[:2]
+            roi = self._scale_roi(frame, ROI_MARCH_QUEUE_BAR)
+            rx, ry = max(0, roi.x), max(0, roi.y)
+            rw, rh = min(w - rx, roi.w), min(h - ry, roi.h)
+            if rw >= 20 and rh >= 20:
+                sub = frame[ry : ry + rh, rx : rx + rw]
+                if float(np.std(sub)) >= 8.0:
+                    try:
+                        up = cv2.resize(sub, (0, 0), fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+                        up_items = get_ocr_engine().recognize_all(up, min_conf=0.25)
+                        for it in up_items:
+                            parsed = self._parse_march_queue_fraction(it.text)
+                            if parsed is not None:
+                                return parsed
+                    except Exception:
+                        pass
+        return None
+
+    def _check_march_queue_status(
+        self, frame: np.ndarray, log_prefix: str = "[野外采集]"
+    ) -> tuple[bool, Optional[tuple[int, int]]]:
+        """Check right-side march queue bar before searching.
+
+        Returns `(is_full, queue_tuple)`:
+        - `curr >= max_q > 0` (e.g. 2/2, 3/3, 4/4, 5/5) -> `(True, (curr, max_q))`
+        - `curr < max_q` (e.g. 1/2, 2/5) -> `(False, (curr, max_q))`
+        - No queue badge visible (e.g. 0 troops marching) -> `(False, None)`
+        """
+        if self._match_templates(
+            frame,
+            ("AllArmiesBusy1.png", "AllArmiesBusy2.png"),
+            threshold=0.86,
+            roi_1280=ROI_MARCH_QUEUE_BAR,
+        ) is not None:
+            self._log("INFO", f"{log_prefix} 右侧队列栏图标提示已满，无需搜索。")
+            return True, None
+        q = self._read_march_queue_count(frame)
+        if q is not None:
+            curr, max_q = q
+            if curr >= max_q > 0:
+                self._log(
+                    "INFO",
+                    f"{log_prefix} 屏幕右侧队列栏显示 {curr}/{max_q}（队列已满），无需搜索采集。",
+                )
+                return True, q
+            self._log(
+                "INFO",
+                f"{log_prefix} 屏幕右侧队列栏显示 {curr}/{max_q}（剩余 {max_q - curr} 个空闲队列），可以继续搜索。",
+            )
+            return False, q
+        return False, None
 
     def _is_all_armies_busy(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> bool:
         if self._match_templates(
@@ -1261,21 +1367,33 @@ class RoKTaskBot:
                 if dist_retry == 0:
                     self._log("INFO", f"[野外采集 第{r + 1}/{self.config.gather_rounds}队] 正在搜索【{res_name}】...")
 
-                # Fast check: if already on World Map and march queue bar shows full (e.g. 2/2, 5/5), stop early
+                # 1. Check right-side march queue bar before searching (works in BOTH Home City and World Map!)
                 pre_frame = self._capture()
                 pre_state, _ = self.detect_gui_state(pre_frame)
-                if pre_state == "MAP":
-                    q_pre = self._read_march_queue_count(pre_frame)
-                    if q_pre is not None and q_pre[0] >= q_pre[1] > 0:
-                        self._log("INFO", f"[野外采集] 行军队列已满 ({q_pre[0]}/{q_pre[1]})，跳过采集搜索。")
+                checked_map_queue = False
+                if pre_state in ("HOME", "MAP"):
+                    is_full, _q_pre = self._check_march_queue_status(pre_frame, "[野外采集]")
+                    if is_full:
                         all_queues_full = True
                         break
+                    if pre_state == "MAP":
+                        checked_map_queue = True
 
                 # Recenter camera on Home City after previous map pans so searches radiate from our city
                 if camera_drifted:
                     self._log("INFO", "[野外采集] 返回主城重置搜索圆心，优先查找主城附近矿点...")
                     self._ensure_home_city()
                     camera_drifted = False
+                    checked_map_queue = False
+
+                # 2. Switch to World Map first and verify right-side queue bar BEFORE tapping Magnifier
+                if not checked_map_queue and self._ensure_world_map():
+                    map_frame = self._capture()
+                    if not self._is_search_panel_open(map_frame):
+                        is_full, _q_map = self._check_march_queue_status(map_frame, "[野外采集]")
+                        if is_full:
+                            all_queues_full = True
+                            break
 
                 if not self._ensure_world_map_search_open():
                     self._log("WARN", "[野外采集] 未能打开野外搜索面板，跳过本轮。")
@@ -1487,11 +1605,20 @@ class RoKTaskBot:
 
             pre_frame = self._capture()
             pre_state, _ = self.detect_gui_state(pre_frame)
-            if pre_state == "MAP":
-                q_pre = self._read_march_queue_count(pre_frame)
-                if q_pre is not None and q_pre[0] >= q_pre[1] > 0:
-                    self._log("INFO", f"[打野蛮人] 行军队列已满 ({q_pre[0]}/{q_pre[1]})，跳过打野搜索。")
+            checked_map_queue = False
+            if pre_state in ("HOME", "MAP"):
+                is_full, _q_pre = self._check_march_queue_status(pre_frame, "[打野蛮人]")
+                if is_full:
                     break
+                if pre_state == "MAP":
+                    checked_map_queue = True
+
+            if not checked_map_queue and self._ensure_world_map():
+                map_frame = self._capture()
+                if not self._is_search_panel_open(map_frame):
+                    is_full, _q_map = self._check_march_queue_status(map_frame, "[打野蛮人]")
+                    if is_full:
+                        break
 
             if not self._ensure_world_map_search_open():
                 self._log("WARN", "[打野蛮人] 未能打开野外搜索面板，跳过本轮。")

@@ -1244,3 +1244,119 @@ def test_gather_explicit_target_level_sets_exact_level(monkeypatch) -> None:
     assert state["searched_lv"] == 4
 
 
+def test_march_queue_fraction_parser_and_upscaled_ocr() -> None:
+    """Right-side queue parser handles 1/2, 2/2, 3/3, 4/4, 5/5, OCR quirks, and 2.5x upscaled tiny HUD badge."""
+    assert RoKTaskBot._parse_march_queue_fraction("1/2") == (1, 2)
+    assert RoKTaskBot._parse_march_queue_fraction("2/2") == (2, 2)
+    assert RoKTaskBot._parse_march_queue_fraction("3/3") == (3, 3)
+    assert RoKTaskBot._parse_march_queue_fraction("4/4") == (4, 4)
+    assert RoKTaskBot._parse_march_queue_fraction("5/5") == (5, 5)
+    assert RoKTaskBot._parse_march_queue_fraction("队列 3／3") == (3, 3)
+    assert RoKTaskBot._parse_march_queue_fraction("l/2") == (1, 2)
+    assert RoKTaskBot._parse_march_queue_fraction("2|2") == (2, 2)
+    assert RoKTaskBot._parse_march_queue_fraction("01:25") is None
+    assert RoKTaskBot._parse_march_queue_fraction("12/22") is None
+
+    # Render a realistic small right-side HUD badge "2/2" inside ROI_MARCH_QUEUE_BAR and verify real RapidOCR reads it
+    frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    cv2.rectangle(frame, (1165, 130), (1255, 168), (20, 28, 38), -1)
+    cv2.putText(frame, "2/2", (1182, 158), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2, cv2.LINE_AA)
+    bot = RoKTaskBot(driver=_ScriptedDriver(frame_fn=lambda: frame))
+    assert bot._read_march_queue_count(frame) == (2, 2)
+
+
+def test_gather_checks_right_queue_bar_home_map_and_stops_when_full(monkeypatch) -> None:
+    """Verify right-side queue bar check:
+    1) 3/3, 4/4, 5/5 in HOME City stops immediately with 0 taps.
+    2) HOME -> MAP switch with 4/4 on MAP stops BEFORE tapping Magnifier.
+    3) 1/2 allows 1 gather; once sidebar updates to 2/2, round 2 stops cleanly without searching again.
+    """
+    # 1) Full queue visible right in HOME City (3/3, 4/4, 5/5) -> 0 taps
+    for full_label in ("3/3", "4/4", "5/5"):
+        drv_home = _ScriptedDriver()
+        bot_home = RoKTaskBot(driver=drv_home, config=RoKConfig(enable_gather=True, gather_rounds=3))
+        monkeypatch.setattr(bot_home, "_sleep", lambda _s: None)
+        monkeypatch.setattr(bot_home, "detect_gui_state", lambda _f: ("HOME", None))
+        monkeypatch.setattr(
+            bot_home,
+            "_ocr_items",
+            lambda _f, roi_1280=None, min_conf=0.42, lbl=full_label: [_make_item(lbl, 1210, 150)]
+            if roi_1280 is not None and roi_1280[0] >= 1100
+            else [],
+        )
+        assert bot_home.task_gather_resource() == 0
+        assert drv_home.taps == []
+
+    # 2) Queue bar not visible in HOME, switches to MAP where 4/4 IS visible -> never taps Magnifier!
+    state2 = {"view": "HOME"}
+
+    def on_tap2(x: int, y: int) -> None:
+        if state2["view"] == "HOME" and abs(x - 60) < 35 and abs(y - 640) < 35:
+            state2["view"] = "MAP"
+
+    drv_map = _ScriptedDriver(on_tap=on_tap2)
+    bot_map = RoKTaskBot(driver=drv_map, config=RoKConfig(enable_gather=True, gather_rounds=3))
+    monkeypatch.setattr(bot_map, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot_map, "detect_gui_state", lambda _f: (state2["view"], None))
+    monkeypatch.setattr(
+        bot_map,
+        "_ocr_items",
+        lambda _f, roi_1280=None, min_conf=0.42: [_make_item("4/4", 1210, 150)]
+        if state2["view"] == "MAP" and roi_1280 is not None and roi_1280[0] >= 1100
+        else [],
+    )
+    assert bot_map.task_gather_resource() == 0
+    assert POS_MAGNIFIER not in drv_map.taps
+
+    # 3) Starts at 1/2 with gather_rounds=3 -> dispatches 1 squad, queue becomes 2/2 -> stops before round 2!
+    state3 = {"screen": "world_map", "active": 1, "max_q": 2, "magnifier_taps": 0}
+
+    def on_tap3(x: int, y: int) -> None:
+        s = state3["screen"]
+        if s == "world_map" and abs(x - POS_MAGNIFIER[0]) < 30 and abs(y - POS_MAGNIFIER[1]) < 30:
+            state3["magnifier_taps"] += 1
+            state3["screen"] = "search_open"
+        elif s == "search_open" and abs(x - 450) < 40 and abs(y - 450) < 40:
+            state3["screen"] = "node_centered"
+        elif s == "node_centered" and abs(x - POS_MAP_CENTER[0]) < 30:
+            state3["screen"] = "node_popup"
+        elif s == "node_popup" and abs(x - 900) < 40:
+            state3["screen"] = "troop_select"
+        elif s == "troop_select" and abs(x - 1020) < 40:
+            state3["screen"] = "march_confirm"
+        elif s == "march_confirm" and abs(x - 980) < 40:
+            state3["active"] += 1
+            state3["screen"] = "world_map"
+
+    drv3 = _ScriptedDriver(on_tap=on_tap3)
+    bot3 = RoKTaskBot(driver=drv3, config=RoKConfig(enable_gather=True, gather_resource="food", gather_rounds=3))
+    monkeypatch.setattr(bot3, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot3, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(
+        bot3,
+        "detect_gui_state",
+        lambda _f: ("MAP", None) if state3["screen"] == "world_map" else ("UNKNOWN", None),
+    )
+
+    def fake_ocr3(_frame, roi_1280=None, min_conf=0.42):
+        s = state3["screen"]
+        if s == "world_map" and roi_1280 is not None and roi_1280[0] >= 1100:
+            return [_make_item(f"{state3['active']}/{state3['max_q']}", 1210, 150)]
+        if s == "search_open":
+            return [_make_item("Cropland", 450, 640), _make_item("搜索", 450, 450)]
+        if s == "node_popup":
+            return [_make_item("Lv.5 Cropland", 860, 220), _make_item("采集", 900, 500)]
+        if s == "troop_select":
+            return [_make_item("创建部队", 1020, 200)]
+        if s == "march_confirm":
+            return [_make_item("行军 00:45", 980, 620)]
+        return []
+
+    monkeypatch.setattr(bot3, "_ocr_items", fake_ocr3)
+
+    assert bot3.task_gather_resource() == 1
+    assert state3["active"] == 2
+    assert state3["magnifier_taps"] == 1
+
+
+
