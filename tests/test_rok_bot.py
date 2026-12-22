@@ -249,21 +249,54 @@ def test_safety_guard_exit_game_clicks_cancel(monkeypatch) -> None:
     assert driver.taps == [(500, 440)]
 
 
+def _draw_green_hex_upgrade(canvas: np.ndarray, cx: int, cy: int, r: int = 32) -> None:
+    """Draw a bright green hexagon button with a centered white upward arrow (RoK ring Upgrade)."""
+    pts = np.array(
+        [
+            [
+                int(round(cx + r * np.cos(np.deg2rad(60 * k - 30)))),
+                int(round(cy + r * np.sin(np.deg2rad(60 * k - 30)))),
+            ]
+            for k in range(6)
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(canvas, [pts], (40, 210, 40))
+    # Crisp white upward arrow inside the hexagon
+    head = np.array(
+        [
+            [cx, cy - int(r * 0.52)],
+            [cx - int(r * 0.34), cy - int(r * 0.04)],
+            [cx + int(r * 0.34), cy - int(r * 0.04)],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(canvas, [head], (255, 255, 255))
+    cv2.rectangle(
+        canvas,
+        (cx - int(r * 0.14), cy - int(r * 0.06)),
+        (cx + int(r * 0.14), cy + int(r * 0.40)),
+        (255, 255, 255),
+        -1,
+    )
+
+
 def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
-    """Direct pinned building flow (never opens Quests): Pin tap -> City Ring -> Modal ('Building Requirements') -> Prereq GO -> Ring -> Modal Upgrade."""
+    """Direct pinned building flow (never opens Quests): Pin tap -> Green hex ring -> Modal -> Prereq GO -> Ring -> normal Upgrade (never Instant Upgrade)."""
     state = {"screen": "city_idle"}
     city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
     _paste_tpl(city_frame, "map_button_0.png", 20, 620)
 
-    ring_info_frame = city_frame.copy()
-    icx, icy = _paste_tpl(ring_info_frame, "building_info_button.png", 520, 460)
+    ring_hex_frame = city_frame.copy()
+    hex_cx, hex_cy = 680, 470
+    _draw_green_hex_upgrade(ring_hex_frame, hex_cx, hex_cy, r=32)
 
     modal_frame = city_frame.copy()
     _paste_tpl(modal_frame, "window.png", 1065, 56)
 
     def make_frame() -> np.ndarray:
         if state["screen"] == "city_ring_ch":
-            return ring_info_frame
+            return ring_hex_frame
         if state["screen"] in ("modal_ch_prereq", "modal_wall_ready"):
             return modal_frame
         return city_frame
@@ -272,7 +305,7 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
         s = state["screen"]
         if s == "city_idle" and abs(x - 640) < 30 and abs(y - 340) < 30:
             state["screen"] = "city_ring_ch"
-        elif s == "city_ring_ch" and abs(x - (icx + 95)) < 40 and abs(y - icy) < 40:
+        elif s == "city_ring_ch" and abs(x - hex_cx) < 35 and abs(y - hex_cy) < 35:
             state["screen"] = "modal_ch_prereq"
         elif s == "modal_ch_prereq" and abs(x - 940) < 50 and abs(y - 260) < 40:
             state["screen"] = "city_ring_wall"
@@ -304,7 +337,8 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
         if s == "modal_wall_ready":
             return [
                 _make_item("Building Power +500", 640, 220),
-                _make_item("Upgrade", 860, 560),
+                _make_item("Instant Upgrade", 540, 560, conf=0.99),
+                _make_item("Upgrade", 860, 560, conf=0.90),
             ]
         return []
 
@@ -312,11 +346,158 @@ def test_upgrade_prerequisite_go_then_upgrade(monkeypatch) -> None:
 
     upgraded = bot.task_upgrade_building()
     assert upgraded is True
+    assert bot.last_upgraded_count == 1
     assert state["screen"] == "city_upgrading"
-    # Verify it tapped pinned City Hall (640, 340) and NEVER touched Quests icon (45, 170)!
+    # Verify it tapped pinned City Hall (640, 340), green hex (680, 470), normal Upgrade (860, 560),
+    # and NEVER touched Quests icon (45, 170) or Instant Upgrade (540, 560)!
     assert (640, 340) in driver.taps
-    assert all(not (tx < 100 and 120 <= ty <= 220) for tx, ty in driver.taps)
+    assert (hex_cx, hex_cy) in driver.taps
     assert (860, 560) in driver.taps
+    assert (540, 560) not in driver.taps
+    assert all(not (tx < 100 and 120 <= ty <= 220) for tx, ty in driver.taps)
+
+
+def test_upgrade_multi_building_parallel_and_busy_fallback(monkeypatch) -> None:
+    """City Hall busy -> skips to Academy (#2) and Barracks (#3) to fill both builder queues; stops on Queue Full."""
+    buildings = [(640, 340), (420, 460), (860, 460)]
+    city_frame = np.full((720, 1280, 3), 35, dtype=np.uint8)
+    _paste_tpl(city_frame, "map_button_0.png", 20, 620)
+    modal_frame = city_frame.copy()
+    _paste_tpl(modal_frame, "window.png", 1065, 56)
+
+    def _run_scenario(queue_full_on_b2: bool):
+        state = {"screen": "city", "selected": -1}
+        tapped_buildings: list[int] = []
+
+        def make_frame() -> np.ndarray:
+            if state["screen"].startswith("modal_"):
+                return modal_frame
+            if state["screen"] == "ring":
+                f = city_frame.copy()
+                bx, by = buildings[state["selected"]]
+                _draw_green_hex_upgrade(f, bx + 45, min(680, by + 90), r=32)
+                return f
+            return city_frame
+
+        def on_tap(x: int, y: int) -> None:
+            if state["screen"] == "city":
+                for i, (bx, by) in enumerate(buildings):
+                    if abs(x - bx) < 35 and abs(y - by) < 35:
+                        state["selected"] = i
+                        tapped_buildings.append(i)
+                        state["screen"] = "ring"
+                        return
+            elif state["screen"] == "ring":
+                bx, by = buildings[state["selected"]]
+                if abs(x - (bx + 45)) < 40 and abs(y - min(680, by + 90)) < 40:
+                    state["screen"] = f"modal_{state['selected']}"
+            elif state["screen"].startswith("modal_") and abs(x - 860) < 50 and abs(y - 560) < 40:
+                state["screen"] = "city"
+
+        driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+        bot = RoKTaskBot(
+            driver=driver,
+            config=RoKConfig(upgrade_attempts=2, upgrade_building_positions=list(buildings)),
+        )
+        monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+        monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: state.__setitem__("screen", "city"))
+
+        def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+            s = state["screen"]
+            if s == "modal_0":
+                return [
+                    _make_item("Upgrading 01:20:00", 820, 280),
+                    _make_item("Speed Up", 960, 280),
+                ]
+            if s == "modal_1":
+                if queue_full_on_b2:
+                    return [_make_item("Queue Full", 820, 320)]
+                return [_make_item("Upgrade", 860, 560)]
+            if s == "modal_2":
+                return [_make_item("Upgrade", 860, 560)]
+            return []
+
+        monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+        ok = bot.task_upgrade_building()
+        return ok, bot.last_upgraded_count, tapped_buildings
+
+    ok1, cnt1, seq1 = _run_scenario(queue_full_on_b2=False)
+    assert ok1 is True
+    assert cnt1 == 2
+    assert seq1 == [0, 1, 2]
+
+    ok2, cnt2, seq2 = _run_scenario(queue_full_on_b2=True)
+    assert ok2 is False
+    assert cnt2 == 0
+    assert seq2 == [0, 1]
+
+
+def test_gather_retries_center_and_uses_cyan_button(monkeypatch) -> None:
+    """Corrupted *_new templates must be gone; Gather retries (640,360), skips 'Gathering Speed', and clicks cyan button."""
+    assert not (DEFAULT_ROK_ASSETS_DIR / "resource_gather_button_new.png").exists()
+    assert not (DEFAULT_ROK_ASSETS_DIR / "new_troops_button_new.png").exists()
+
+    state = {"screen": "world_map"}
+
+    def make_frame() -> np.ndarray:
+        img = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        if state["screen"] == "node_popup":
+            # Bright cyan button (#00CCFF -> BGR (255, 204, 0)) at (860, 480, 180, 46)
+            cv2.rectangle(img, (860, 480), (1040, 526), (255, 204, 0), -1)
+        return img
+
+    def on_tap(x: int, y: int) -> None:
+        s = state["screen"]
+        if s == "world_map" and abs(x - POS_MAGNIFIER[0]) < 30 and abs(y - POS_MAGNIFIER[1]) < 30:
+            state["screen"] = "search_open"
+        elif s == "search_open" and abs(x - 450) < 40 and abs(y - 450) < 40:
+            state["screen"] = "node_centered"
+        elif s == "node_centered" and abs(x - 640) < 20 and abs(y - 360) < 20:
+            # First tap (640, 320) intentionally misses; retry (640, 360) opens popup!
+            state["screen"] = "node_popup"
+        elif s == "node_popup" and 860 <= x <= 1040 and 480 <= y <= 526:
+            state["screen"] = "troop_select"
+        elif s == "troop_select" and abs(x - 1020) < 40 and abs(y - 200) < 40:
+            state["screen"] = "march_confirm"
+        elif s == "march_confirm" and abs(x - 980) < 40 and abs(y - 620) < 40:
+            state["screen"] = "world_map"
+
+    driver = _ScriptedDriver(on_tap=on_tap, frame_fn=make_frame)
+    bot = RoKTaskBot(
+        driver=driver,
+        config=RoKConfig(enable_gather=True, gather_resource="food", gather_rounds=1),
+    )
+    monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+    monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda max_taps=2: None)
+    monkeypatch.setattr(bot, "detect_gui_state", lambda _f: ("MAP", None) if state["screen"] == "world_map" else ("UNKNOWN", None))
+
+    def fake_ocr(_frame, roi_1280=None, min_conf=0.42):
+        s = state["screen"]
+        if s == "search_open":
+            return [_make_item("Cropland", 450, 640), _make_item("Search", 450, 450)]
+        if s == "node_popup":
+            # Contains NO standalone Gather OCR text — only buff text that MUST be ignored!
+            return [
+                _make_item("Lv.5 Cropland", 860, 220),
+                _make_item("Gathering Speed +25%", 860, 340),
+            ]
+        if s == "troop_select":
+            return [_make_item("New Troops", 1020, 200)]
+        if s == "march_confirm":
+            return [_make_item("March 00:48", 980, 620)]
+        return []
+
+    monkeypatch.setattr(bot, "_ocr_items", fake_ocr)
+
+    dispatched = bot.task_gather_resource()
+    assert dispatched == 1
+    assert (640, 320) in driver.taps
+    assert (640, 360) in driver.taps
+    # Must NOT click "Gathering Speed +25%" at (860, 340)
+    assert all(not (abs(tx - 860) < 30 and abs(ty - 340) < 25) for tx, ty in driver.taps)
+    # Must click inside the cyan Gather button rectangle (860..1040, 480..526)
+    assert any(860 <= tx <= 1040 and 480 <= ty <= 526 for tx, ty in driver.taps)
+
 
 
 def test_upgrade_skips_when_busy_or_speedup(monkeypatch) -> None:

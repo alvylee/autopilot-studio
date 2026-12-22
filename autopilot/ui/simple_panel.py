@@ -54,7 +54,7 @@ class SimpleModePanel(QWidget):
         self.base_dir = base_dir
         self._running = False
         self._recording = False
-        self._upgrade_building_pos: Optional[tuple[int, int]] = None
+        self._upgrade_building_positions: list[tuple[int, int]] = []
         self._user_cfg_path = self.base_dir / "workflows" / "rok_user_config.json"
 
         outer = QVBoxLayout(self)
@@ -198,25 +198,47 @@ class SimpleModePanel(QWidget):
         b_lay.addWidget(b_desc)
         vbox.addWidget(b_box)
 
-        # 3. Building Upgrade
+        # 3. Building Upgrade (multi-building + 1-2 builder queues)
         u_box, u_lay = self._make_task_row_box()
-        self._cb_upgrade = QCheckBox("自动建筑升级（含前置跳转与队列避让）")
+        u_head = QHBoxLayout()
+        self._cb_upgrade = QCheckBox("自动建筑升级（主城 + 其他建筑同步升）")
         self._cb_upgrade.setChecked(True)
         self._cb_upgrade.setStyleSheet("font-weight: 700; color: #F8FAFC; border: none;")
-        u_lay.addWidget(self._cb_upgrade)
+        self._upgrade_queues_spin = QSpinBox()
+        self._upgrade_queues_spin.setRange(1, 2)
+        self._upgrade_queues_spin.setValue(2)
+        self._upgrade_queues_spin.setSuffix(" 队列")
+        self._upgrade_queues_spin.setFixedWidth(72)
+        self._upgrade_queues_spin.setToolTip("每轮最多同时启动几个建造队列（单队列选1，有第2队列选2）")
+        self._upgrade_queues_spin.valueChanged.connect(lambda _v: self._save_user_config())
+        u_head.addWidget(self._cb_upgrade, 1)
+        u_head.addWidget(self._upgrade_queues_spin)
+        u_lay.addLayout(u_head)
 
         u_pick_row = QHBoxLayout()
         u_pick_row.setSpacing(6)
-        self._btn_pick_building = QPushButton("指定目标建筑（点一下画面）")
-        self._btn_pick_building.setToolTip("在右侧游戏主城画面上点一下你的市政厅（或其他想升级的建筑），软件会永久记住，不再打开任务界面")
+        self._btn_pick_building = QPushButton("+ 添加升级建筑（点画面）")
+        self._btn_pick_building.setToolTip("在右侧游戏主城默认视角下依次点选市政厅和其他想升级的建筑，软件会永久记住")
         self._btn_pick_building.clicked.connect(lambda: self.request_pick_upgrade_building.emit())
-        self._building_pos_lbl = QLabel("未指定")
-        self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
+        self._btn_undo_building = QPushButton("撤销")
+        self._btn_undo_building.setFixedWidth(48)
+        self._btn_undo_building.setEnabled(False)
+        self._btn_undo_building.clicked.connect(self.pop_upgrade_building_pos)
+        self._btn_clear_buildings = QPushButton("清空")
+        self._btn_clear_buildings.setFixedWidth(48)
+        self._btn_clear_buildings.setEnabled(False)
+        self._btn_clear_buildings.clicked.connect(self.clear_upgrade_building_positions)
         u_pick_row.addWidget(self._btn_pick_building, 1)
-        u_pick_row.addWidget(self._building_pos_lbl)
+        u_pick_row.addWidget(self._btn_undo_building)
+        u_pick_row.addWidget(self._btn_clear_buildings)
         u_lay.addLayout(u_pick_row)
 
-        u_desc = QLabel("直达所选建筑（不碰任务界面）；缺前置自动点「GO/前往」升前置；升级中/队列满自动跳过。")
+        self._building_pos_lbl = QLabel("未指定（依次点选主城和其他要升级的建筑）")
+        self._building_pos_lbl.setWordWrap(True)
+        self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
+        u_lay.addWidget(self._building_pos_lbl)
+
+        u_desc = QLabel("按顺序升级：缺前置自动点「GO」先升前置；主城升级中/资源不足或有第2队列时，自动接着升后面的其他建筑。")
         u_desc.setWordWrap(True)
         u_desc.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
         u_lay.addWidget(u_desc)
@@ -349,6 +371,7 @@ class SimpleModePanel(QWidget):
     # =========================================================================
 
     def build_rok_config(self) -> RoKConfig:
+        positions = list(self._upgrade_building_positions)
         return RoKConfig(
             enable_tutorial=self._cb_tutorial.isChecked(),
             enable_gather=self._cb_gather.isChecked(),
@@ -357,46 +380,111 @@ class SimpleModePanel(QWidget):
             enable_barbarians=self._cb_barb.isChecked(),
             barbarian_rounds=int(self._barb_rounds_spin.value()),
             enable_upgrade=self._cb_upgrade.isChecked(),
-            upgrade_attempts=2,
-            upgrade_building_pos=self._upgrade_building_pos,
+            upgrade_attempts=int(self._upgrade_queues_spin.value()),
+            upgrade_building_pos=positions[0] if positions else None,
+            upgrade_building_positions=positions,
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
             loop_forever=self._cb_loop.isChecked(),
             break_minutes=float(self._break_spin.value()),
         )
 
-    def set_upgrade_building_pos(self, pos: Optional[tuple[int, int]], persist: bool = True) -> None:
-        self._upgrade_building_pos = (int(pos[0]), int(pos[1])) if pos is not None else None
-        if self._upgrade_building_pos is not None:
-            bx, by = self._upgrade_building_pos
-            self._building_pos_lbl.setText(f"✓ ({bx}, {by})")
+    def upgrade_building_positions(self) -> list[tuple[int, int]]:
+        return list(self._upgrade_building_positions)
+
+    def _refresh_building_pos_label(self) -> None:
+        positions = self._upgrade_building_positions
+        has_items = bool(positions)
+        self._btn_undo_building.setEnabled(has_items)
+        self._btn_clear_buildings.setEnabled(has_items)
+        if has_items:
+            parts = [
+                f"#{i + 1}{'主城' if i == 0 else ''}({x},{y})"
+                for i, (x, y) in enumerate(positions)
+            ]
+            self._building_pos_lbl.setText(f"✓ 已选 {len(positions)} 座：" + " → ".join(parts))
             self._building_pos_lbl.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 700; border: none;")
-            self._btn_pick_building.setText("重新指定主建筑")
         else:
-            self._building_pos_lbl.setText("未指定")
+            self._building_pos_lbl.setText("未指定（依次点选主城和其他要升级的建筑）")
             self._building_pos_lbl.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600; border: none;")
-            self._btn_pick_building.setText("指定目标建筑（点一下画面）")
+
+    def set_upgrade_building_positions(self, positions: list[tuple[int, int]], persist: bool = True) -> None:
+        deduped: list[tuple[int, int]] = []
+        for raw in positions:
+            pt = (int(raw[0]), int(raw[1]))
+            if pt not in deduped:
+                deduped.append(pt)
+        self._upgrade_building_positions = deduped
+        self._refresh_building_pos_label()
         if persist:
             self._save_user_config()
+
+    def set_upgrade_building_pos(self, pos: Optional[tuple[int, int]], persist: bool = True) -> None:
+        if pos is not None:
+            self.set_upgrade_building_positions([(int(pos[0]), int(pos[1]))], persist=persist)
+        else:
+            self.set_upgrade_building_positions([], persist=persist)
+
+    def add_upgrade_building_pos(self, pos: tuple[int, int], persist: bool = True) -> tuple[int, bool]:
+        """Append a building coordinate, or update an existing slot if within 20px."""
+        pt = (int(pos[0]), int(pos[1]))
+        for idx, (ex, ey) in enumerate(self._upgrade_building_positions):
+            if abs(ex - pt[0]) <= 20 and abs(ey - pt[1]) <= 20:
+                self._upgrade_building_positions[idx] = pt
+                self._refresh_building_pos_label()
+                if persist:
+                    self._save_user_config()
+                return idx + 1, True
+        self._upgrade_building_positions.append(pt)
+        self._refresh_building_pos_label()
+        if persist:
+            self._save_user_config()
+        return len(self._upgrade_building_positions), False
+
+    def pop_upgrade_building_pos(self) -> None:
+        if self._upgrade_building_positions:
+            self._upgrade_building_positions.pop()
+            self._refresh_building_pos_label()
+            self._save_user_config()
+
+    def clear_upgrade_building_positions(self) -> None:
+        self._upgrade_building_positions = []
+        self._refresh_building_pos_label()
+        self._save_user_config()
 
     def _load_user_config(self) -> None:
         if not self._user_cfg_path.is_file():
             return
         try:
             data = json.loads(self._user_cfg_path.read_text(encoding="utf-8"))
-            pos = data.get("upgrade_building_pos")
-            if isinstance(pos, list) and len(pos) == 2:
-                self.set_upgrade_building_pos((int(pos[0]), int(pos[1])), persist=False)
+            raw_list = data.get("upgrade_building_positions")
+            if isinstance(raw_list, list):
+                pts = [
+                    (int(p[0]), int(p[1]))
+                    for p in raw_list
+                    if isinstance(p, list) and len(p) == 2
+                ]
+                self.set_upgrade_building_positions(pts, persist=False)
+            else:
+                pos = data.get("upgrade_building_pos")
+                if isinstance(pos, list) and len(pos) == 2:
+                    self.set_upgrade_building_pos((int(pos[0]), int(pos[1])), persist=False)
+            queues = data.get("upgrade_queues")
+            if isinstance(queues, int) and 1 <= queues <= 2:
+                self._upgrade_queues_spin.blockSignals(True)
+                self._upgrade_queues_spin.setValue(queues)
+                self._upgrade_queues_spin.blockSignals(False)
         except Exception:
             pass
 
     def _save_user_config(self) -> None:
         try:
             self._user_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            positions = [[x, y] for x, y in self._upgrade_building_positions]
             payload = {
-                "upgrade_building_pos": list(self._upgrade_building_pos)
-                if self._upgrade_building_pos is not None
-                else None
+                "upgrade_building_positions": positions,
+                "upgrade_building_pos": positions[0] if positions else None,
+                "upgrade_queues": int(self._upgrade_queues_spin.value()),
             }
             self._user_cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:

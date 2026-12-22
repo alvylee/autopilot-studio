@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
@@ -59,7 +59,8 @@ ROI_HOME_MAP_BTN = (0, 580, 145, 140)
 ROI_MODAL_CLOSE_X = (860, 10, 410, 210)
 ROI_MENU_CORNER = (1130, 550, 150, 170)
 ROI_SEARCH_PANEL = (110, 320, 1060, 380)
-ROI_NODE_ACTION = (420, 220, 820, 480)
+ROI_NODE_ACTION = (140, 180, 1080, 500)
+ROI_MARCH_QUEUE_BAR = (1140, 80, 140, 260)
 ROI_NEW_TROOPS = (700, 70, 560, 380)
 ROI_MARCH_BTN = (680, 460, 580, 250)
 ROI_MODAL_CENTER = (200, 70, 880, 540)
@@ -85,12 +86,28 @@ class RoKConfig:
     enable_upgrade: bool = True
     upgrade_attempts: int = 2
     upgrade_building_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord picked by user (e.g. City Hall)
+    upgrade_building_positions: list[tuple[int, int]] = field(default_factory=list)
 
     enable_quests: bool = True
     enable_alliance_help: bool = True
 
     loop_forever: bool = True
     break_minutes: float = 2.0
+
+    def effective_upgrade_positions(self) -> list[tuple[int, int]]:
+        """Return ordered, deduplicated 1280x720 upgrade target positions."""
+        out: list[tuple[int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        if self.upgrade_building_pos is not None:
+            pt = (int(self.upgrade_building_pos[0]), int(self.upgrade_building_pos[1]))
+            out.append(pt)
+            seen.add(pt)
+        for raw in self.upgrade_building_positions:
+            pt = (int(raw[0]), int(raw[1]))
+            if pt not in seen:
+                out.append(pt)
+                seen.add(pt)
+        return out
 
 
 @dataclass
@@ -128,6 +145,8 @@ class RoKTaskBot:
         self._pause_event.set()
         self._gather_cycle_idx = 0
         self.cycles_completed = 0
+        self._ring_anchor: Optional[tuple[int, int]] = None
+        self.last_upgraded_count: int = 0
         self._tpl_cache: dict[str, Optional[np.ndarray]] = {}
 
     # --- Lifecycle controls ---
@@ -678,17 +697,80 @@ class RoKTaskBot:
 
     def _is_all_armies_busy(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> bool:
         if self._match_templates(
-            frame, ("AllArmiesBusy1.png", "AllArmiesBusy2.png"), threshold=0.72
+            frame,
+            ("AllArmiesBusy1.png", "AllArmiesBusy2.png"),
+            threshold=0.86,
+            roi_1280=ROI_MARCH_QUEUE_BAR,
         ) is not None:
             return True
         ocr_list = items if items is not None else self._ocr_items(frame, roi_1280=(260, 100, 980, 560))
         self._check_safety_guards(frame, ocr_list)
         return (
             self._find_regex_in_items(
-                ocr_list, r"队列已满|所有部队|All.*Busy|No.*Available|Max.*March|0/\d+\s*队列"
+                ocr_list,
+                r"队列已满|所有部队|All.*Busy|No.*Available|Max.*March|0/\d+\s*队列|No\s*Troops?\s*Available",
             )
             is not None
         )
+
+    def _find_cyan_action_button(
+        self,
+        frame: np.ndarray,
+        roi_1280: tuple[int, int, int, int],
+        min_w_1280: int = 85,
+        max_w_1280: int = 310,
+        min_h_1280: int = 24,
+        max_h_1280: int = 95,
+        label: str = "青色按钮",
+    ) -> Optional[MatchResult]:
+        """Locate RoK's bright cyan (#00CCFF) action button (Gather / New Troops / Upgrade) by colour/shape."""
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return None
+        h, w = frame.shape[:2]
+        roi = self._scale_roi(frame, roi_1280)
+        rx, ry = max(0, roi.x), max(0, roi.y)
+        rw, rh = min(w - rx, roi.w), min(h - ry, roi.h)
+        if rw < 10 or rh < 10:
+            return None
+
+        sub = frame[ry : ry + rh, rx : rx + rw]
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (85, 130, 170), (108, 255, 255))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        min_w, max_w = min_w_1280 * sx, max_w_1280 * sx
+        min_h, max_h = min_h_1280 * sy, max_h_1280 * sy
+
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best: Optional[MatchResult] = None
+        best_score = -1e9
+        for cnt in contours:
+            x, y, cw, ch = cv2.boundingRect(cnt)
+            if not (min_w <= cw <= max_w and min_h <= ch <= max_h):
+                continue
+            aspect = cw / float(ch)
+            if not (1.7 <= aspect <= 6.8):
+                continue
+            filled = np.zeros_like(mask)
+            cv2.drawContours(filled, [cnt], -1, 255, thickness=-1)
+            fill_ratio = cv2.countNonZero(filled) / float(cw * ch)
+            if fill_ratio < 0.58:
+                continue
+            cy = ry + y + ch // 2
+            score = (cy / float(h)) * 1.5 + fill_ratio + min(cw / float(w), 0.25)
+            if score > best_score:
+                best_score = score
+                best = MatchResult(
+                    found=True,
+                    rect=Rect(rx + x, ry + y, cw, ch),
+                    confidence=float(min(0.95, 0.55 + fill_ratio * 0.35)),
+                    text="",
+                    label=label,
+                )
+        return best
 
     # =========================================================================
     # High-Level Tasks
@@ -737,8 +819,146 @@ class RoKTaskBot:
                 break
             self._sleep(0.8)
 
+    def _is_resource_node_popup_open(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        if (
+            self._match_templates(
+                frame, ("resource_gather_button.png",), threshold=0.72, roi_1280=ROI_NODE_ACTION
+            )
+            is not None
+        ):
+            return True
+        return (
+            self._find_regex_in_items(
+                items,
+                r"(?:采集|\bGather\b|Lv\.?\s*\d+|Level\s*\d+|Remaining|Resource|"
+                r"Cropland|Logging|Stone\s*Deposit|Gold\s*Deposit|Corn|Timber|"
+                r"农田|伐木|采石|金矿|资源点|剩余|联盟领土)",
+            )
+            is not None
+        )
+
+    def _is_dispatch_screen_open(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
+        if (
+            self._match_templates(
+                frame, ("new_troops_button.png",), threshold=0.70, roi_1280=ROI_NEW_TROOPS
+            )
+            is not None
+        ):
+            return True
+        if (
+            self._match_templates(
+                frame, ("troops_match_button.png",), threshold=0.72, roi_1280=ROI_MARCH_BTN
+            )
+            is not None
+        ):
+            return True
+        return (
+            self._find_regex_in_items(
+                items,
+                r"Dispatch|派遣|出征|选择部队|New\s*Troops?|创建部队|新建部队|\bMarch\b|行军",
+            )
+            is not None
+        )
+
+    def _locate_and_tap_gather(
+        self,
+        frame_node: np.ndarray,
+        node_items: list[MatchResult],
+        node_popup_open: bool,
+    ) -> Optional[MatchResult]:
+        """4-tier Gather button locator: template -> low-conf OCR -> cyan button -> fallback."""
+        deadline = time.monotonic() + 1.8
+        cur_frame = frame_node
+        last_ocr_texts = [self._normalize_ocr_text(it.text) for it in node_items if it.text.strip()]
+        first_iter = True
+        exclude_re = r"Speed|Bonus|Boost|Rate|速度|加成|强化|Gathering|Gatherer"
+
+        while True:
+            if not first_iter:
+                cur_frame = self._capture()
+            first_iter = False
+
+            # 1. Clean template match (no corrupted *_new template)
+            tpl_hit = self._match_templates(
+                cur_frame, ("resource_gather_button.png",), threshold=0.72, roi_1280=ROI_NODE_ACTION
+            )
+            if tpl_hit is not None and tpl_hit.center is not None:
+                self._emit_frame(cur_frame, [tpl_hit])
+                tx, ty = self.driver.tap(tpl_hit.center[0], tpl_hit.center[1], jitter=4)
+                self._log(
+                    "SUCCESS",
+                    f"[野外采集] 模板命中并点击【采集】({tx}, {ty}, 置信度={tpl_hit.confidence:.2f})",
+                )
+                self._sleep(1.2)
+                return tpl_hit
+
+            # 2. Relaxed bilingual OCR with lower confidence threshold for blue-on-cyan text
+            items = self._ocr_items(cur_frame, roi_1280=ROI_NODE_ACTION, min_conf=0.30)
+            last_ocr_texts = [self._normalize_ocr_text(it.text) for it in items if it.text.strip()]
+            self._check_safety_guards(cur_frame, items)
+            ocr_matches = [
+                it
+                for it in items
+                if it.center is not None
+                and self._normalize_ocr_text(it.text)
+                and not re.search(exclude_re, self._normalize_ocr_text(it.text), flags=re.IGNORECASE)
+                and re.search(r"(?:采集|\bGather\b)", self._normalize_ocr_text(it.text), flags=re.IGNORECASE)
+            ]
+            if ocr_matches:
+                # Pick bottom-most match in case a title/label near the top mentions Gather
+                hit = max(ocr_matches, key=lambda it: it.center[1] if it.center is not None else -1)
+                assert hit.center is not None
+                self._emit_frame(cur_frame, [hit])
+                tx, ty = self.driver.tap(hit.center[0], hit.center[1], jitter=4)
+                self._log("SUCCESS", f"[野外采集] OCR识别并点击【{hit.text}】({tx}, {ty})")
+                self._sleep(1.2)
+                return hit
+
+            if time.monotonic() >= deadline:
+                break
+            self._sleep(0.35)
+
+        if node_popup_open:
+            # 3. Language/font/version-independent bright cyan button detector
+            cyan_hit = self._find_cyan_action_button(
+                cur_frame, roi_1280=(140, 320, 1080, 360), label="青色采集按钮"
+            )
+            if cyan_hit is not None and cyan_hit.center is not None:
+                self._emit_frame(cur_frame, [cyan_hit])
+                tx, ty = self.driver.tap(cyan_hit.center[0], cyan_hit.center[1], jitter=4)
+                self._log(
+                    "SUCCESS",
+                    f"[野外采集] 通过青色按钮特征命中并点击【采集】({tx}, {ty}, 置信度={cyan_hit.confidence:.2f})",
+                )
+                self._sleep(1.2)
+                return cyan_hit
+
+            # 4. Last-resort fallback coordinate when popup is confirmed open
+            tx, ty = self._scale_pt(cur_frame, *POS_FALLBACK_GATHER)
+            self.driver.tap(tx, ty, jitter=4)
+            self._log(
+                "WARN",
+                f"[野外采集] 【采集】未直接识别到，已使用兜底坐标 ({tx}, {ty}) 点击"
+                + (f"（区域文字: {', '.join(last_ocr_texts[:6])}）" if last_ocr_texts else ""),
+            )
+            self._sleep(1.2)
+            return MatchResult(
+                found=True,
+                rect=Rect(tx - 10, ty - 10, 20, 20),
+                confidence=0.5,
+                label="fallback:采集",
+            )
+
+        self._emit_frame(cur_frame, [])
+        if last_ocr_texts:
+            self._log(
+                "INFO",
+                f"未命中【采集】，当前区域识别到文字: {', '.join(last_ocr_texts[:8])}",
+            )
+        return None
+
     def task_gather_resource(self) -> int:
-        """Search and dispatch gathering troops using GuiDetector + hybrid template/OCR + fallbacks."""
+        """Search and dispatch gathering troops using GuiDetector + hybrid template/OCR + cyan button + fallbacks."""
         self._set_task("自动野外采集")
         self._log("INFO", f">>> 开始任务：自动野外采集（计划派出 {self.config.gather_rounds} 队）")
 
@@ -794,63 +1014,102 @@ class RoKTaskBot:
                 self._dismiss_popups_safely(2)
                 continue
 
-            # Tap map center (640, 320) to open the found resource node popup
-            self._tap_ref(*POS_MAP_CENTER, wait_after=1.0)
+            # Let the world map camera pan settle, then try clicking the centered resource node
+            self._sleep(0.4)
+            frame_node = self._capture()
+            node_items: list[MatchResult] = []
+            node_popup_open = False
+            for pt in (POS_MAP_CENTER, (640, 360), (640, 390)):
+                self._tap_ref(*pt, wait_after=1.0)
+                frame_node = self._capture()
+                node_items = self._ocr_items(frame_node, roi_1280=(120, 100, 1100, 580))
+                if self._is_resource_node_popup_open(frame_node, node_items):
+                    node_popup_open = True
+                    break
 
             # Check if all armies are already busy before tapping Gather
-            frame_node = self._capture()
-            node_items = self._ocr_items(frame_node, roi_1280=(260, 100, 980, 560))
             if self._is_all_armies_busy(frame_node, node_items):
                 self._log("INFO", "[野外采集] 所有出征队列已满，结束本轮采集。")
                 self._dismiss_popups_safely(2)
                 break
 
-            node_popup_open = (
-                self._find_regex_in_items(
-                    node_items,
-                    r"Lv\.?\s*\d+|Level|Resource|Remaining|Cropland|Logging|Stone|Gold|农田|伐木|采石|金矿|资源|剩余|采集|Gather",
-                )
-                is not None
-            )
-
-            # Tap "Gather / 采集" (template + relaxed OCR + proven fallback (950, 500) when popup is open)
-            gather_hit = self._find_and_tap_button(
-                ocr_pattern=r"(?:采集|\bGather\b)",
-                templates=("resource_gather_button.png", "resource_gather_button_new.png"),
-                tpl_threshold=0.70,
-                roi_1280=ROI_NODE_ACTION,
-                timeout=3.0,
-                wait_after=1.2,
-                label="采集",
-                fallback_pos=POS_FALLBACK_GATHER if node_popup_open else None,
-            )
+            # Tap "Gather / 采集" (template -> low-conf OCR -> cyan button -> fallback)
+            gather_hit = self._locate_and_tap_gather(frame_node, node_items, node_popup_open)
             if gather_hit is None:
-                self._log("WARN", "[野外采集] 未检测到【采集/Gather】按钮（可能被占领或点偏），尝试下一轮。")
+                seen_node = [self._normalize_ocr_text(it.text) for it in node_items if it.text.strip()][:8]
+                self._log(
+                    "WARN",
+                    "[野外采集] 未检测到【采集/Gather】按钮（可能被占领或点偏），尝试下一轮"
+                    + (f"（当前画面文字: {', '.join(seen_node)}）" if seen_node else "。"),
+                )
                 continue
 
-            # Check busy again after Gather click
+            # Post-tap verification & single retry if still sitting on the resource node popup
             frame_troop = self._capture()
-            troop_items = self._ocr_items(frame_troop, roi_1280=(260, 60, 980, 600))
+            troop_items = self._ocr_items(frame_troop, roi_1280=(200, 60, 1040, 620))
             if self._is_all_armies_busy(frame_troop, troop_items):
                 self._log("INFO", "[野外采集] 出征队列已满，结束本轮采集。")
                 self._dismiss_popups_safely(2)
                 break
 
-            # Only allow fallback coordinate for New Troops if dispatch panel header is visible
+            if not self._is_dispatch_screen_open(frame_troop, troop_items) and self._is_resource_node_popup_open(
+                frame_troop, troop_items
+            ):
+                self._log("WARN", "[野外采集] 首次点击采集未进入派兵页，尝试用青色按钮/兜底坐标重试一次...")
+                retry_cyan = self._find_cyan_action_button(
+                    frame_troop, roi_1280=(140, 320, 1080, 360), label="重试青色采集按钮"
+                )
+                if retry_cyan is not None and retry_cyan.center is not None:
+                    self._emit_frame(frame_troop, [retry_cyan])
+                    self.driver.tap(retry_cyan.center[0], retry_cyan.center[1], jitter=4)
+                else:
+                    tx, ty = self._scale_pt(frame_troop, *POS_FALLBACK_GATHER)
+                    self.driver.tap(tx, ty, jitter=4)
+                self._sleep(1.2)
+                frame_troop = self._capture()
+                troop_items = self._ocr_items(frame_troop, roi_1280=(200, 60, 1040, 620))
+                if self._is_all_armies_busy(frame_troop, troop_items):
+                    self._log("INFO", "[野外采集] 出征队列已满，结束本轮采集。")
+                    self._dismiss_popups_safely(2)
+                    break
+
+            # Only allow cyan/fallback New Troops tap if dispatch panel header is visible
             dispatch_visible = (
                 self._find_regex_in_items(troop_items, r"Dispatch|派遣|出征|选择部队|New\s*Troops?|创建部队")
                 is not None
             )
             new_troop = self._find_and_tap_button(
                 ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
-                templates=("new_troops_button.png", "new_troops_button_new.png"),
+                templates=("new_troops_button.png",),
                 tpl_threshold=0.70,
                 roi_1280=ROI_NEW_TROOPS,
                 timeout=3.0,
                 wait_after=1.1,
                 label="创建部队",
-                fallback_pos=POS_FALLBACK_NEW_TROOPS if dispatch_visible else None,
+                fallback_pos=None,
             )
+            if new_troop is None and dispatch_visible:
+                nt_cyan = self._find_cyan_action_button(
+                    frame_troop, roi_1280=ROI_NEW_TROOPS, label="青色创建部队按钮"
+                )
+                if nt_cyan is not None and nt_cyan.center is not None:
+                    self._emit_frame(frame_troop, [nt_cyan])
+                    tx, ty = self.driver.tap(nt_cyan.center[0], nt_cyan.center[1], jitter=4)
+                    self._log("SUCCESS", f"[野外采集] 通过青色按钮命中并点击【创建部队】({tx}, {ty})")
+                    self._sleep(1.1)
+                    new_troop = nt_cyan
+                else:
+                    tx, ty = self._scale_pt(frame_troop, *POS_FALLBACK_NEW_TROOPS)
+                    self.driver.tap(tx, ty, jitter=4)
+                    self._log("WARN", f"[野外采集] 【创建部队】未直接识别到，已使用兜底坐标 ({tx}, {ty}) 点击")
+                    self._sleep(1.1)
+                    new_troop = MatchResult(
+                        found=True,
+                        rect=Rect(tx - 10, ty - 10, 20, 20),
+                        confidence=0.5,
+                        label="fallback:创建部队",
+                    )
+
             if new_troop is None:
                 if gather_hit.label.startswith("fallback:"):
                     self._log("WARN", "[野外采集] 兜底点击采集后未打开派兵页，尝试下一轮。")
@@ -954,7 +1213,7 @@ class RoKTaskBot:
             # Tap "New Troops / 创建部队"
             new_troop = self._find_and_tap_button(
                 ocr_pattern=r"(?:创建部队|新建部队|New\s*Troops?)",
-                templates=("new_troops_button.png", "new_troops_button_new.png"),
+                templates=("new_troops_button.png",),
                 tpl_threshold=0.72,
                 roi_1280=ROI_NEW_TROOPS,
                 timeout=3.0,
@@ -983,33 +1242,131 @@ class RoKTaskBot:
 
         return dispatched
 
+    def _ring_search_roi(self) -> tuple[int, int, int, int]:
+        """1280x720 ROI around the currently selected building where its action ring (hexagon buttons) appears."""
+        pos = getattr(self, "_ring_anchor", None)
+        if not pos:
+            return (160, 100, 960, 600)
+        bx, by = pos
+        x0, y0 = max(0, bx - 340), max(60, by - 280)
+        x1, y1 = min(REF_W, bx + 340), min(REF_H - 10, by + 320)
+        return (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
+
+    def _find_green_hex_upgrade(self, frame: np.ndarray) -> Optional[MatchResult]:
+        """Locate the GREEN HEXAGON button with a white up-arrow (RoK building ring 'Upgrade').
+
+        Pure colour/shape detection, so it survives client updates that change icon art slightly:
+        bright saturated convex hexagon/round button with an interior white upward arrow.
+        """
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return None
+        h, w = frame.shape[:2]
+        roi = self._scale_roi(frame, self._ring_search_roi())
+        rx, ry = max(0, roi.x), max(0, roi.y)
+        rw, rh = min(w - rx, roi.w), min(h - ry, roi.h)
+        if rw < 10 or rh < 10:
+            return None
+        sub = frame[ry : ry + rh, rx : rx + rw]
+        hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+        green = cv2.inRange(hsv, (35, 110, 120), (88, 255, 255))
+        green = cv2.morphologyEx(green, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        white = cv2.inRange(hsv, (0, 0, 185), (179, 85, 255))
+
+        s = min(w / float(REF_W), h / float(REF_H))
+        s2 = (w / float(REF_W)) * (h / float(REF_H))
+        min_dim, max_dim = 30 * s, 125 * s
+        min_area, max_area = 700 * s2, 13000 * s2
+        erode_k = max(3, int(round(3 * s))) | 1
+        erode_kernel = np.ones((erode_k, erode_k), np.uint8)
+        contours, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        pin = getattr(self, "_ring_anchor", None)
+        pin_px = self._scale_pt(frame, pin[0], pin[1]) if pin else None
+        best: Optional[MatchResult] = None
+        best_score = -1e9
+        for cnt in contours:
+            x, y, cw, ch = cv2.boundingRect(cnt)
+            if not (min_dim <= cw <= max_dim and min_dim <= ch <= max_dim):
+                continue
+            box_area = float(cw * ch)
+            if box_area < min_area or box_area > max_area:
+                continue
+            aspect = cw / float(ch)
+            if not 0.70 <= aspect <= 1.40:
+                continue
+            # Convex hull solidity check rejects irregular city grass/trees
+            hull = cv2.convexHull(cnt)
+            hull_area = cv2.contourArea(hull)
+            if hull_area <= 0 or (cv2.contourArea(cnt) / hull_area) < 0.78:
+                continue
+            filled = np.zeros_like(green)
+            cv2.drawContours(filled, [cnt], -1, 255, thickness=-1)
+            fill_ratio = cv2.countNonZero(filled) / box_area
+            if fill_ratio < 0.55:
+                continue
+            # Erode interior so bright outer rim/glow or adjacent walls don't fake an arrow
+            eroded = cv2.erode(filled, erode_kernel, iterations=1)
+            eroded_count = cv2.countNonZero(eroded)
+            if eroded_count <= 0:
+                continue
+            inner = cv2.bitwise_and(white, eroded)
+            arrow_ratio = cv2.countNonZero(inner) / float(eroded_count)
+            if arrow_ratio < 0.03 or arrow_ratio > 0.60:
+                continue
+            ys, xs = np.nonzero(inner)
+            if xs.size == 0:
+                continue
+            # Require horizontal centering of the arrow inside the button
+            if abs(float(np.mean(xs)) - (x + cw / 2.0)) > 0.30 * cw:
+                continue
+            # Arrow should be "upward": slightly more white mass in upper half of button
+            upward = float(np.mean(ys < (y + ch / 2.0))) - 0.5
+            approx = cv2.approxPolyDP(hull, 0.03 * cv2.arcLength(hull, True), True)
+            poly_bonus = 0.15 if 5 <= len(approx) <= 10 else 0.0
+            cx, cy = rx + x + cw // 2, ry + y + ch // 2
+            score = fill_ratio + min(arrow_ratio, 0.25) * 2 + upward * 0.5 + poly_bonus
+            if pin_px is not None:
+                dist = ((cx - pin_px[0]) ** 2 + (cy - pin_px[1]) ** 2) ** 0.5
+                score -= dist / float(max(w, h))
+            if score > best_score:
+                best_score = score
+                conf = float(max(0.0, min(1.0, 0.5 + fill_ratio * 0.3 + min(arrow_ratio, 0.25))))
+                best = MatchResult(
+                    found=True,
+                    rect=Rect(rx + x, ry + y, cw, ch),
+                    confidence=conf,
+                    text="",
+                    label="绿色六边形升级按钮",
+                )
+        return best
+
     def _open_selected_building_upgrade_modal(self, frame: np.ndarray, items: list[MatchResult]) -> bool:
-        """When a building is selected in Home City (circular ring visible), tap its Upgrade icon to open the modal."""
-        # 1. Floating 'Upgrade / 升级' label under the circular up-arrow button
-        ring_items = self._filter_items_in_roi(frame, items, roi_1280=(180, 220, 920, 460))
-        upg_ring = self._find_regex_in_items(ring_items, r"(?:升级|\bUpgrade\b)")
-        if upg_ring is not None and upg_ring.center is not None:
-            self._emit_frame(frame, [upg_ring])
-            self.driver.tap(upg_ring.center[0], upg_ring.center[1], jitter=4)
-            self._log("INFO", f"[建筑升级] 点击建筑环形菜单【{upg_ring.text}】，正在打开升级面板...")
+        """When a building is selected in Home City (action ring visible), tap the GREEN HEXAGON up-arrow button."""
+        # 1. Primary: green hexagon with white up-arrow (colour + shape, independent of language/icon art)
+        hex_hit = self._find_green_hex_upgrade(frame)
+        if hex_hit is not None and hex_hit.center is not None:
+            self._emit_frame(frame, [hex_hit])
+            self.driver.tap(hex_hit.center[0], hex_hit.center[1], jitter=3)
+            self._log(
+                "INFO",
+                f"[建筑升级] 点击绿色六边形升级按钮 ({hex_hit.center[0]}, {hex_hit.center[1]})，正在打开升级面板...",
+            )
             self._sleep(1.2)
             return True
 
-        # 2. Pure icon fallback: locate Info (i) circle -> Upgrade arrow circle sits ~95px to its right
-        info_hit = self._match_templates(
-            frame,
-            ("building_info_button.png", "building_info_button_2.png"),
-            threshold=0.72,
-            roi_1280=(180, 200, 920, 480),
+        # 2. Fallback: short floating 'Upgrade / 升级' label under the ring button (exact short label only,
+        #    so long texts like 'Upgrade to Lv.' or building descriptions are not mis-clicked)
+        ring_items = self._filter_items_in_roi(frame, items, roi_1280=self._ring_search_roi())
+        upg_ring = self._find_regex_in_items(
+            [it for it in ring_items if len(self._normalize_ocr_text(it.text)) <= 8],
+            r"^(?:升级|Upgrade)$",
         )
-        if info_hit is not None and info_hit.center is not None:
-            h, w = frame.shape[:2]
-            dx = int(round(95 * w / float(REF_W)))
-            tx = min(w - 10, info_hit.center[0] + dx)
-            ty = info_hit.center[1]
-            self._emit_frame(frame, [info_hit])
-            self.driver.tap(tx, ty, jitter=4)
-            self._log("INFO", f"[建筑升级] 检测到建筑信息图标，点击右侧环形升级图标 ({tx}, {ty}) 打开升级面板...")
+        if upg_ring is not None and upg_ring.center is not None:
+            self._emit_frame(frame, [upg_ring])
+            self.driver.tap(upg_ring.center[0], upg_ring.center[1], jitter=3)
+            self._log("INFO", f"[建筑升级] 点击建筑环形菜单文字【{upg_ring.text}】，正在打开升级面板...")
             self._sleep(1.2)
             return True
 
@@ -1067,52 +1424,57 @@ class RoKTaskBot:
         go_candidates.sort(key=lambda it: it.center[1] if it.center else 9999)
         return go_candidates[0]
 
+    def _recenter_home_city(self) -> None:
+        """Toggle out to World Map and back into Home City to reset camera pan after a prerequisite GO jump."""
+        self._dismiss_popups_safely(2)
+        frame = self._capture()
+        state, hit = self.detect_gui_state(frame)
+        if state != "HOME":
+            return
+        self._log("INFO", "[建筑升级] 切换野外再返回主城，以恢复默认居中视角...")
+        if hit is not None and hit.center is not None:
+            self.driver.tap(hit.center[0], hit.center[1], jitter=4)
+            self._sleep(1.8)
+        else:
+            self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=1.8)
+        self._ensure_home_city()
+
     def task_upgrade_building(self) -> bool:
-        """Smart prerequisite-aware building upgrade using user-pinned building position (never opens Quests)."""
+        """Multi-building prerequisite-aware upgrade (City Hall + other buildings) using green-hex detection."""
         self._set_task("自动建筑升级")
-        self._log("INFO", ">>> 开始任务：自动建筑升级（直达目标建筑 + 环形菜单 + 前置智能跳转）")
+        self._log("INFO", ">>> 开始任务：自动建筑升级（主城 + 其他建筑并行升级 + 绿色六边形按钮 + 前置跳转）")
 
-        upgraded_any = False
-        for attempt in range(max(1, self.config.upgrade_attempts)):
-            self._check_control()
-            frame = self._capture()
-            items = self._ocr_items(frame)
-            self._check_safety_guards(frame, items)
+        self._ring_anchor = None
+        self.last_upgraded_count = 0
+        targets = self.config.effective_upgrade_positions()
+        max_starts = max(1, self.config.upgrade_attempts)
+        upgraded_count = 0
+        queue_full = False
+        camera_panned = False
 
-            # 1. Always click Free speedup first if visible
-            free_hit = self._find_regex_in_items(items, r"免费|\bFree\b")
-            if free_hit is not None and free_hit.center is not None:
-                self.driver.tap(free_hit.center[0], free_hit.center[1], jitter=4)
-                self._log("SUCCESS", "[建筑升级] 点击【免费/Free】立即完成建造！")
-                self._sleep(1.0)
-                continue
+        def _has_ring_upgrade_cue(f: np.ndarray, items_list: list[MatchResult]) -> bool:
+            if self._find_green_hex_upgrade(f) is not None:
+                return True
+            ring_items = self._filter_items_in_roi(f, items_list, roi_1280=self._ring_search_roi())
+            return (
+                self._find_regex_in_items(
+                    [it for it in ring_items if len(self._normalize_ocr_text(it.text)) <= 8],
+                    r"^(?:升级|Upgrade)$",
+                )
+                is not None
+            )
 
-            # 2. If neither Upgrade modal nor building ring is open, tap the user-pinned building directly!
-            if not self._is_upgrade_modal_open(frame, items) and not self._open_selected_building_upgrade_modal(
-                frame, items
-            ):
-                if not self.config.upgrade_building_pos:
-                    self._log(
-                        "WARN",
-                        "[建筑升级] 尚未指定目标建筑！请先在左侧点击【指定目标建筑】，并在右侧游戏画面上点一下你的市政厅（只需点一次，以后自动记住）。",
-                    )
-                    break
+        def _has_ring_busy_cue(f: np.ndarray, items_list: list[MatchResult]) -> Optional[MatchResult]:
+            tpl_busy = self._match_templates(
+                f, ("speed_up_button.png",), threshold=0.74, roi_1280=self._ring_search_roi()
+            )
+            if tpl_busy is not None:
+                return tpl_busy
+            ring_items = self._filter_items_in_roi(f, items_list, roi_1280=self._ring_search_roi())
+            return self._find_regex_in_items(ring_items, r"加速|Speed\s*Up|升级中|Upgrading")
 
-                self._ensure_home_city()
-                bx, by = self.config.upgrade_building_pos
-                self._log("INFO", f"[建筑升级 第{attempt + 1}次] 直接点击已指定的目标建筑 ({bx}, {by})...")
-                self._tap_ref(bx, by, wait_after=1.1, jitter=4)
-
-                # If a floating resource/troop bubble absorbed the 1st tap, tap once more to select the building
-                chk_frame = self._capture()
-                chk_items = self._ocr_items(chk_frame)
-                if not self._is_upgrade_modal_open(chk_frame, chk_items) and not self._open_selected_building_upgrade_modal(
-                    chk_frame, chk_items
-                ):
-                    self._log("INFO", "[建筑升级] 首次点击未弹出环形菜单（可能先收了气泡），再点一次目标建筑...")
-                    self._tap_ref(bx, by, wait_after=1.1, jitter=3)
-
-            # 3. Traverse building selection ring -> upgrade modal -> prerequisite chain (up to 6 hops)
+        def _traverse_upgrade_chain(initial_label: str) -> str:
+            nonlocal camera_panned
             for _depth in range(6):
                 frame2 = self._capture()
                 items2 = self._ocr_items(frame2)
@@ -1122,22 +1484,28 @@ class RoKTaskBot:
                 f_hit = self._find_regex_in_items(items2, r"免费|\bFree\b")
                 if f_hit is not None and f_hit.center is not None:
                     self.driver.tap(f_hit.center[0], f_hit.center[1], jitter=4)
-                    self._log("SUCCESS", "[建筑升级] 点击【免费/Free】完成建造！")
+                    self._log("SUCCESS", f"[建筑升级 {initial_label}] 点击【免费/Free】完成建造！")
                     self._sleep(1.0)
                     continue
 
-                # If we just landed on a building in the city (circular ring, modal NOT open yet),
-                # tap the circular Upgrade button first to open the Upgrade modal!
+                # If we just landed on a building ring (modal NOT open yet), tap the green hexagon Upgrade button
                 if not self._is_upgrade_modal_open(frame2, items2):
                     if self._open_selected_building_upgrade_modal(frame2, items2):
                         continue
+                    ring_busy = _has_ring_busy_cue(frame2, items2)
+                    if ring_busy is not None:
+                        self._log(
+                            "INFO",
+                            f"[建筑升级 {initial_label}] 该建筑环形菜单显示【{ring_busy.text or ring_busy.label}】（升级中），尝试下一座建筑。",
+                        )
+                        return "skip_building"
                     seen2 = [self._normalize_ocr_text(it.text) for it in items2 if it.text.strip()][:8]
                     self._log(
                         "WARN",
-                        "[建筑升级] 跳转建筑后未找到环形【升级/Upgrade】图标，无法打开升级面板"
+                        f"[建筑升级 {initial_label}] 未找到绿色六边形升级按钮，无法打开升级面板"
                         + (f"（当前画面文字: {', '.join(seen2)}）" if seen2 else "。"),
                     )
-                    break
+                    return "not_found"
 
                 # --- Inside Upgrade Modal ---
                 # Priority B: Missing prerequisite ("前往 / GO") -> jump to prerequisite building!
@@ -1150,73 +1518,184 @@ class RoKTaskBot:
                 if go_hit is not None and go_hit.center is not None:
                     self._emit_frame(frame2, [go_hit])
                     self.driver.tap(go_hit.center[0], go_hit.center[1], jitter=4)
-                    self._log("INFO", "[建筑升级] 检测到前置建筑未达标，点击【前往/GO】跳转前置建筑...")
+                    self._ring_anchor = (640, 360)
+                    camera_panned = True
+                    self._log("INFO", f"[建筑升级 {initial_label}] 检测到前置建筑未达标，点击【前往/GO】跳转前置建筑...")
                     self._sleep(1.6)
                     continue
 
-                # Priority C: Truly busy / blocked (NOTE: NEVER match generic word 'Building'!)
+                # Priority C1: All builder queues are full -> stop immediately
+                modal_items = self._filter_items_in_roi(frame2, items2, roi_1280=(420, 140, 800, 540))
+                full_hit = self._find_regex_in_items(
+                    modal_items,
+                    r"队列已满|第二建造队列?|Queue\s*Full|2nd\s*Builder|Builder.*Busy|Recruit.*Builder",
+                )
+                if full_hit is not None:
+                    self._log(
+                        "WARN",
+                        f"[建筑升级 {initial_label}] 检测到【{full_hit.text}】（建造队列已满），结束本轮升级。",
+                    )
+                    self._dismiss_popups_safely(2)
+                    return "queue_full"
+
+                # Priority C2: This building is already upgrading or lacks resources -> try next building!
                 busy_tpl = self._match_templates(
                     frame2, ("speed_up_button.png",), threshold=0.74, roi_1280=(480, 150, 740, 520)
                 )
-                busy_items = self._filter_items_in_roi(frame2, items2, roi_1280=(420, 140, 800, 540))
                 busy_hit = busy_tpl or self._find_regex_in_items(
-                    busy_items,
-                    r"升级中|建造中|队列已满|资源不足|加速|Speed\s*Up|Upgrading|Queue\s*Full|"
-                    r"Insufficient\s*Resource|Not\s*Enough|Builder.*Busy|2nd\s*Builder|第二建造队列",
+                    modal_items,
+                    r"升级中|建造中|加速|Speed\s*Up|Upgrading|资源不足|Insufficient\s*Resource|Not\s*Enough|Buy\s*Now",
                 )
                 if busy_hit is not None:
                     self._log(
                         "WARN",
-                        f"[建筑升级] 检测到【{busy_hit.text or busy_hit.label}】（建筑升级中/队列已满/资源不足），关闭弹窗跳过。",
+                        f"[建筑升级 {initial_label}] 检测到【{busy_hit.text or busy_hit.label}】（该建筑升级中或资源不足），关闭弹窗尝试下一座建筑。",
                     )
                     self._dismiss_popups_safely(2)
-                    return upgraded_any
+                    return "skip_building"
 
-                # Priority D: All prerequisites met -> click the Upgrade button in the lower modal area!
+                # Priority D: Click normal Upgrade button (NEVER Instant Upgrade / gem button!)
                 upg_hit = self._match_templates(
                     frame2, ("upgrade_button.png",), threshold=0.72, roi_1280=(320, 420, 840, 260)
                 )
                 if upg_hit is None:
-                    upg_items = self._filter_items_in_roi(frame2, items2, roi_1280=(320, 420, 840, 260))
-                    upg_hit = self._find_regex_in_items(upg_items, r"(?:升级|\bUpgrade\b)")
+                    upg_roi_items = self._filter_items_in_roi(frame2, items2, roi_1280=(320, 420, 840, 260))
+                    upg_candidates = [
+                        it
+                        for it in upg_roi_items
+                        if it.center is not None
+                        and re.search(r"(?:升级|\bUpgrade\b)", self._normalize_ocr_text(it.text), flags=re.IGNORECASE)
+                        and not re.search(
+                            r"Instant|立即|宝石|\bGem", self._normalize_ocr_text(it.text), flags=re.IGNORECASE
+                        )
+                    ]
+                    if upg_candidates:
+                        # Normal Upgrade button sits to the right of Instant Upgrade
+                        upg_hit = max(upg_candidates, key=lambda it: it.center[0] if it.center is not None else -1)
+                if upg_hit is None:
+                    upg_hit = self._find_cyan_action_button(
+                        frame2, roi_1280=(600, 440, 560, 230), label="面板升级按钮"
+                    )
+
                 if upg_hit is not None and upg_hit.center is not None:
                     self._emit_frame(frame2, [upg_hit])
                     self.driver.tap(upg_hit.center[0], upg_hit.center[1], jitter=4)
-                    self._log("INFO", f"[建筑升级] 已点击面板内【升级/Upgrade】({upg_hit.center[0]}, {upg_hit.center[1]})，正在校验结果...")
+                    self._log(
+                        "INFO",
+                        f"[建筑升级 {initial_label}] 已点击面板内【升级/Upgrade】({upg_hit.center[0]}, {upg_hit.center[1]})，正在校验结果...",
+                    )
                     self._sleep(1.3)
 
-                    # Verify upgrade actually started (check if queue-full/resource-shortage modal popped up)
                     after_frame = self._capture()
                     after_items = self._ocr_items(after_frame, roi_1280=(220, 100, 860, 540))
                     self._check_safety_guards(after_frame, after_items)
-                    blocked = self._find_regex_in_items(
+                    q_blocked = self._find_regex_in_items(
                         after_items,
-                        r"队列已满|资源不足|招募|第二建造|Queue\s*Full|2nd\s*Builder|Recruit|Insufficient|Not\s*Enough|Buy\s*Now",
+                        r"队列已满|招募|第二建造|Queue\s*Full|2nd\s*Builder|Recruit",
                     )
-                    if blocked is not None:
+                    if q_blocked is not None:
                         self._log(
                             "WARN",
-                            f"[建筑升级] 点击升级后弹出【{blocked.text}】（队列忙碌或资源不足），本次未能开始升级。",
+                            f"[建筑升级 {initial_label}] 点击升级后弹出【{q_blocked.text}】（队列已满），结束本轮升级。",
                         )
                         self._dismiss_popups_safely(3)
-                        return upgraded_any
+                        return "queue_full"
+                    r_blocked = self._find_regex_in_items(
+                        after_items,
+                        r"资源不足|Insufficient|Not\s*Enough|Buy\s*Now",
+                    )
+                    if r_blocked is not None:
+                        self._log(
+                            "WARN",
+                            f"[建筑升级 {initial_label}] 点击升级后弹出【{r_blocked.text}】（资源不足），尝试下一座建筑。",
+                        )
+                        self._dismiss_popups_safely(3)
+                        return "skip_building"
 
-                    upgraded_any = True
-                    self._log("SUCCESS", "[建筑升级] 校验通过，已成功启动建筑升级！")
-                    break
+                    self._log("SUCCESS", f"[建筑升级 {initial_label}] 校验通过，已成功启动建筑升级！")
+                    return "upgraded"
 
                 seen_modal = [self._normalize_ocr_text(it.text) for it in items2 if it.text.strip()][:8]
                 self._log(
                     "WARN",
-                    "[建筑升级] 升级面板内未找到可点击的【升级/Upgrade】按钮"
+                    f"[建筑升级 {initial_label}] 升级面板内未找到可点击的【升级/Upgrade】按钮"
                     + (f"（识别文字: {', '.join(seen_modal)}）" if seen_modal else "。"),
                 )
-                break
+                return "not_found"
 
+            return "not_found"
+
+        # Initial frame inspection: handle Free speedup or an already-open upgrade modal/ring
+        frame = self._capture()
+        items = self._ocr_items(frame)
+        self._check_safety_guards(frame, items)
+        free_hit = self._find_regex_in_items(items, r"免费|\bFree\b")
+        if free_hit is not None and free_hit.center is not None:
+            self.driver.tap(free_hit.center[0], free_hit.center[1], jitter=4)
+            self._log("SUCCESS", "[建筑升级] 点击【免费/Free】立即完成建造！")
+            self._sleep(1.0)
+            frame = self._capture()
+            items = self._ocr_items(frame)
+            self._check_safety_guards(frame, items)
+
+        already_open = self._is_upgrade_modal_open(frame, items) or _has_ring_upgrade_cue(frame, items)
+        if already_open:
+            outcome = _traverse_upgrade_chain("当前界面")
+            if outcome == "upgraded":
+                upgraded_count += 1
+            elif outcome == "queue_full":
+                queue_full = True
+            if not targets:
+                self.last_upgraded_count = upgraded_count
+                self._dismiss_popups_safely(2)
+                return upgraded_count > 0
+
+        if not targets:
+            self._log(
+                "WARN",
+                "[建筑升级] 尚未指定目标建筑！请先在左侧点击【+ 添加升级建筑】，并在右侧画面依次点选市政厅和其他要升级的建筑。",
+            )
+            return False
+
+        for idx, (bx, by) in enumerate(targets):
+            if upgraded_count >= max_starts or queue_full:
+                break
+            self._check_control()
+            if idx > 0 and camera_panned:
+                self._recenter_home_city()
+                camera_panned = False
+            self._ensure_home_city()
+            self._ring_anchor = (bx, by)
+            self._log("INFO", f"[建筑升级 目标#{idx + 1}/{len(targets)}] 点击指定建筑 ({bx}, {by})...")
+            self._tap_ref(bx, by, wait_after=1.1, jitter=4)
+
+            # If a floating bubble absorbed the 1st tap, tap once more to select the building
+            chk_frame = self._capture()
+            chk_items = self._ocr_items(chk_frame)
+            if (
+                not self._is_upgrade_modal_open(chk_frame, chk_items)
+                and not _has_ring_upgrade_cue(chk_frame, chk_items)
+                and _has_ring_busy_cue(chk_frame, chk_items) is None
+            ):
+                self._log("INFO", f"[建筑升级 目标#{idx + 1}] 首次点击未弹出环形菜单（可能先收了气泡），再点一次...")
+                self._tap_ref(bx, by, wait_after=1.1, jitter=3)
+
+            outcome = _traverse_upgrade_chain(f"目标#{idx + 1}")
+            if outcome == "upgraded":
+                upgraded_count += 1
+                if upgraded_count < max_starts:
+                    self._dismiss_popups_safely(2)
+            elif outcome == "queue_full":
+                queue_full = True
+                break
+            else:
+                self._dismiss_popups_safely(1)
+
+        self.last_upgraded_count = upgraded_count
         self._dismiss_popups_safely(2)
-        if not upgraded_any:
+        if upgraded_count == 0:
             self._log("WARN", "[建筑升级] 本轮未成功启动任何建筑升级（请核对上方日志原因）。")
-        return upgraded_any
+        return upgraded_count > 0
 
     def task_claim_quests(self) -> int:
         """Open Quest panel (45,170), claim all Quests & Daily Objectives, and open 5 daily chests."""
@@ -1312,7 +1791,9 @@ class RoKTaskBot:
                     any_action_succeeded = True
                 if self.config.enable_upgrade:
                     upgraded = self.task_upgrade_building()
-                    summary_parts.append("建筑升级: 已启动" if upgraded else "建筑升级: 未启动")
+                    summary_parts.append(
+                        f"建筑升级: 已启动{self.last_upgraded_count}座" if upgraded else "建筑升级: 未启动"
+                    )
                     if upgraded:
                         any_action_succeeded = True
                 if self.config.enable_gather:

@@ -31,7 +31,7 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert win._canvas.current_frame() is not None
     assert not win._right_panel_container.isVisible()
 
-    # Pick target upgrade building (960x540 center (480, 270) -> 1280x720 (640, 360))
+    # Pick 2 target upgrade buildings on 960x540 -> normalized 1280x720: (640, 360) and (400, 480)
     win._start_pick_upgrade_building()
     app.processEvents()
     assert win._pending_pick_upgrade_building is True
@@ -40,7 +40,12 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert win._pending_pick_upgrade_building is False
     assert win._canvas.mode == "browse"
 
-    # Verify RoKConfig builder reflects checkboxes, spinboxes, and pinned building accurately
+    win._start_pick_upgrade_building()
+    app.processEvents()
+    win._on_canvas_point_picked(300, 360, "#ffffff")
+    assert win._canvas.mode == "browse"
+
+    # Verify RoKConfig builder reflects checkboxes, spinboxes, and multi-building list accurately
     win._simple_panel._cb_barb.setChecked(True)
     win._simple_panel._barb_rounds_spin.setValue(4)
     win._simple_panel._gather_res_cb.setCurrentIndex(2)  # wood
@@ -52,9 +57,18 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     assert cfg.enable_barbarians is True
     assert cfg.barbarian_rounds == 4
     assert cfg.enable_upgrade is True
+    assert cfg.upgrade_attempts == 2
     assert cfg.upgrade_building_pos == (640, 360)
+    assert cfg.upgrade_building_positions == [(640, 360), (400, 480)]
     assert cfg.enable_quests is True
     assert cfg.enable_alliance_help is True
+
+    # Test undo (pop) and clear helpers
+    win._simple_panel.pop_upgrade_building_pos()
+    assert win._simple_panel.upgrade_building_positions() == [(640, 360)]
+    win._simple_panel.clear_upgrade_building_positions()
+    assert win._simple_panel.upgrade_building_positions() == []
+
     # Clean up test-created user config file
     (PROJECT_ROOT / "workflows" / "rok_user_config.json").unlink(missing_ok=True)
 

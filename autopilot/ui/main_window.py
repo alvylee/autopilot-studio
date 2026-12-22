@@ -701,7 +701,7 @@ class MainWindow(QMainWindow):
         self._pending_teach_button = False
         self._pending_pick_upgrade_building = True
         self._guide_banner_lbl.setText(
-            "🎯 请在下方游戏主城画面上，直接点击你的【市政厅】（或想升级的建筑），软件会永久记住该位置！"
+            "🎯 请先确保主城处于默认居中视角，然后在下方画面点击一座想升级的建筑（第1座建议点市政厅，可重复添加学院/城墙/兵营等）！"
         )
         self._guide_banner.setVisible(True)
         self._set_canvas_mode("pick_point")
@@ -1152,16 +1152,33 @@ class MainWindow(QMainWindow):
                 ref_x = int(round(x * 1280.0 / float(w)))
                 ref_y = int(round(y * 720.0 / float(h)))
             else:
+                h, w = 720, 1280
                 ref_x, ref_y = x, y
-            self._simple_panel.set_upgrade_building_pos((ref_x, ref_y))
-            self._canvas.set_matches(
-                [MatchResult(found=True, rect=Rect(max(0, x - 35), max(0, y - 35), 70, 70), confidence=1.0, label="目标建筑 ✓")]
-            )
+            slot_num, updated = self._simple_panel.add_upgrade_building_pos((ref_x, ref_y))
+            all_positions = self._simple_panel.upgrade_building_positions()
+            highlights: list[MatchResult] = []
+            for i, (bx, by) in enumerate(all_positions):
+                px = int(round(bx * w / 1280.0))
+                py = int(round(by * h / 720.0))
+                highlights.append(
+                    MatchResult(
+                        found=True,
+                        rect=Rect(max(0, px - 32), max(0, py - 32), 64, 64),
+                        confidence=1.0,
+                        label=f"#{i + 1}{'主城' if i == 0 else ''}",
+                    )
+                )
+            self._canvas.set_matches(highlights)
+            action_word = "更新" if updated else "添加"
+            total = len(all_positions)
             self._simple_panel.set_live_hint(
-                f"✓ 已指定目标建筑 ({ref_x}, {ref_y})！升级时将直接点击该建筑，不再进入任务界面。",
+                f"✓ 已{action_word}升级建筑 #{slot_num} ({ref_x}, {ref_y})，当前共 {total} 座；可继续点【+ 添加升级建筑】添加学院/城墙/兵营等。",
                 color="#34D399",
             )
-            self._append_log("SUCCESS", f"已指定并保存目标升级建筑坐标: ({ref_x}, {ref_y})（1280x720 基准）。")
+            self._append_log(
+                "SUCCESS",
+                f"已{action_word}目标升级建筑 #{slot_num}: ({ref_x}, {ref_y})（1280x720 基准，当前共 {total} 座）。",
+            )
             self._set_canvas_mode("browse")
             return
 
