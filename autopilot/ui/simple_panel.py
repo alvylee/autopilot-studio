@@ -322,6 +322,31 @@ class SimpleModePanel(QWidget):
         t_lay.addWidget(t_desc)
         vbox.addWidget(t_box)
 
+        # 3c. Troop training (Barracks / Archery Range / Stable / Siege Workshop) - lower priority than upgrades
+        tr_box, tr_lay = self._make_task_row_box()
+        self._cb_train = QCheckBox("自动造兵（兵营 / 靶场 / 马厩 / 攻城武器厂）")
+        self._cb_train.setChecked(False)
+        self._cb_train.setStyleSheet("font-weight: 700; color: #0F172A;")
+        self._cb_train.stateChanged.connect(lambda _s: self._save_user_config())
+        tr_lay.addWidget(self._cb_train)
+        tr_row = QHBoxLayout()
+        tr_row.setSpacing(8)
+        self._train_camp_cbs: dict[str, QCheckBox] = {}
+        for key, label in (("barracks", "兵营"), ("archery", "靶场"), ("stable", "马厩"), ("siege", "攻城武器厂")):
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            cb.setStyleSheet("color: #0F172A; font-size: 11px; font-weight: 600;")
+            cb.stateChanged.connect(lambda _s: self._save_user_config())
+            self._train_camp_cbs[key] = cb
+            tr_row.addWidget(cb)
+        tr_row.addStretch(1)
+        tr_lay.addLayout(tr_row)
+        tr_desc = QLabel("在建筑升级之后执行（升级优先）。自动识别各兵营，点击右侧蓝色六边形进入造兵页；按钮被简化模式/聊天栏/底栏遮挡时会先拖动视角避开；正在造兵则跳过，不花宝石。")
+        tr_desc.setWordWrap(True)
+        tr_desc.setStyleSheet("color: #475569; font-size: 11px; border: none; background: transparent;")
+        tr_lay.addWidget(tr_desc)
+        vbox.addWidget(tr_box)
+
         # 4. Quests + Alliance Help + Alliance Help Request + Tutorial (compact checklist)
         d_box, d_lay = self._make_task_row_box()
         self._cb_quests = QCheckBox("自动领取任务奖励 & 每日 5 个活跃宝箱")
@@ -470,6 +495,8 @@ class SimpleModePanel(QWidget):
             upgrade_building_positions=positions,
             upgrade_auto_scan=self._cb_upgrade_auto_scan.isChecked(),
             enable_tech=self._cb_tech.isChecked(),
+            enable_train=self._cb_train.isChecked(),
+            train_camps=tuple(k for k, cb in self._train_camp_cbs.items() if cb.isChecked()),
             tech_priority=str(self._tech_priority_cb.currentData() or "economy"),
             tech_academy_pos=self._tech_academy_pos,
             enable_quests=self._cb_quests.isChecked(),
@@ -593,6 +620,16 @@ class SimpleModePanel(QWidget):
                 self._cb_upgrade_auto_scan.setChecked(auto_scan)
                 self._cb_upgrade_auto_scan.blockSignals(False)
                 self._refresh_building_pos_label()
+            if isinstance(data.get("enable_train"), bool):
+                self._cb_train.blockSignals(True)
+                self._cb_train.setChecked(data["enable_train"])
+                self._cb_train.blockSignals(False)
+            camps = data.get("train_camps")
+            if isinstance(camps, list):
+                for k, cb in self._train_camp_cbs.items():
+                    cb.blockSignals(True)
+                    cb.setChecked(k in camps)
+                    cb.blockSignals(False)
             acad = data.get("tech_academy_pos")
             if isinstance(acad, list) and len(acad) == 2:
                 self.set_tech_academy_pos((int(acad[0]), int(acad[1])), persist=False)
@@ -631,6 +668,8 @@ class SimpleModePanel(QWidget):
                 if self._tech_academy_pos is not None
                 else None,
                 "tech_priority": str(self._tech_priority_cb.currentData() or "economy"),
+                "enable_train": bool(self._cb_train.isChecked()),
+                "train_camps": [k for k, cb in self._train_camp_cbs.items() if cb.isChecked()],
                 "gather_level": int(self._gather_level_cb.currentData() or 0),
                 "gather_max_march_minutes": int(self._gather_max_march_spin.value()),
             }

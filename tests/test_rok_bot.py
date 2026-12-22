@@ -1473,3 +1473,62 @@ def test_city_help_handshake_bubble_detected_in_screenshot_and_not_in_academy_ri
     assert hit is not None and hit.center is not None
     assert abs(hit.center[0] - 519) <= 15 and abs(hit.center[1] - 193) <= 15
     assert bot._find_city_help_bubble_fast(cv2.imread(str(fx / "academy_ring.png"))) is None
+
+
+def test_camp_ring_identifies_building_and_blue_train_hex_and_blocked_zones():
+    import cv2
+    from pathlib import Path
+
+    fx = Path(__file__).parent / "fixtures"
+    bot = RoKTaskBot(driver=None)
+    expect = {
+        1: ("barracks", 656, False, False),
+        2: ("siege", 850, True, False),
+        3: ("stable", 1176, True, False),
+        4: ("archery", 671, True, False),
+        5: ("archery", 515, True, False),
+    }
+    for i, (key, tx, busy, blocked) in expect.items():
+        frame = cv2.imread(str(fx / f"camp_ring_{i}.png"))
+        k, title = bot._identify_camp(frame)
+        assert k == key, (i, k)
+        loc = bot._locate_train_button(frame, title)
+        assert loc["hex"] is not None and abs(loc["hex"][0] - tx) <= 15, (i, loc)
+        assert loc["busy"] is busy, (i, loc)
+        assert (loc["blocked"] > 0.4) is blocked, (i, loc)
+
+
+def test_blocked_rule_flags_button_under_chat_strip_and_hud():
+    import numpy as np
+
+    bot = RoKTaskBot(driver=None)
+    frame = np.zeros((720, 1280, 3), np.uint8)
+    assert bot._blocked_overlap(frame, (200, 650, 100, 110)) == 1.0  # under 简化模式/chat strip
+    assert bot._blocked_overlap(frame, (700, 660, 100, 110)) == 1.0  # bottom nav bar
+    assert bot._blocked_overlap(frame, (650, 400, 100, 110)) == 0.0
+
+
+def test_train_task_taps_rightmost_blue_hex_and_skips_busy_camp(monkeypatch) -> None:
+    import cv2
+    from pathlib import Path
+
+    fx = Path(__file__).parent / "fixtures"
+
+    def run(fixture: str, camp: str):
+        frame = cv2.imread(str(fx / fixture))
+        drv = _ScriptedDriver(frame_fn=lambda: frame.copy())
+        bot = RoKTaskBot(driver=drv, config=RoKConfig(enable_train=True, train_camps=(camp,)))
+        bot._camp_pos[camp] = (520, 300)
+        monkeypatch.setattr(bot, "_sleep", lambda _s: None)
+        monkeypatch.setattr(bot, "detect_gui_state", lambda _f: ("HOME", None))
+        monkeypatch.setattr(bot, "_ensure_home_city", lambda: True)
+        monkeypatch.setattr(bot, "_dismiss_popups_safely", lambda *_a, **_k: None)
+        monkeypatch.setattr(bot, "_run_training_screen", lambda _n: True)
+        n = bot.task_train_troops()
+        return n, drv.taps
+
+    n, taps = run("camp_ring_1.png", "barracks")  # idle barracks, green upgrade in the middle
+    assert n == 1 and (656, 573) in taps
+
+    n, taps = run("camp_ring_2.png", "siege")  # gold speed-up in the ring -> busy, no train tap
+    assert n == 0 and (850, 488) not in taps

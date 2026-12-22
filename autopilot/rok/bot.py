@@ -95,6 +95,9 @@ class RoKConfig:
     tech_priority: str = "economy"  # "economy" | "military" | "cycle"
     tech_academy_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord of Academy
 
+    enable_train: bool = False
+    train_camps: tuple[str, ...] = ("barracks", "archery", "stable", "siege")
+
     enable_quests: bool = True
     enable_alliance_help: bool = True
     enable_alliance_request: bool = True
@@ -153,10 +156,13 @@ class RoKTaskBot:
         self._pause_event.set()
         self._gather_cycle_idx = 0
         self._tech_cycle_idx = 0
+        self._camp_pos: dict[str, tuple[int, int]] = {}
+        self._train_scan_cursor = 0
         self._city_scan_cursor = 0
         self.cycles_completed = 0
         self._ring_anchor: Optional[tuple[int, int]] = None
         self.last_upgraded_count: int = 0
+        self.last_trained_count: int = 0
         self._tpl_cache: dict[str, Optional[np.ndarray]] = {}
 
     # --- Lifecycle controls ---
@@ -2910,6 +2916,291 @@ class RoKTaskBot:
         self._dismiss_popups_safely(3)
         return hit is not None
 
+    # --- Troop Training (Barracks / Archery Range / Stable / Siege Workshop) ---
+
+    _CAMP_PATTERNS: dict[str, tuple[str, str]] = {
+        "barracks": (r"^(?:兵营|兵營|Barracks)$", "兵营"),
+        "archery": (r"^(?:靶场|靶場|Archery\s*Range)$", "靶场"),
+        "stable": (r"^(?:马厩|馬廄|马|馬|Stable)$", "马厩"),
+        "siege": (r"^(?:攻城武器厂|攻城武器廠|攻城武器|Siege\s*Workshop)$", "攻城武器厂"),
+    }
+    # 1280x720 reference rectangles (x, y, w, h) that cover/darken buttons: top HUD, quest panel,
+    # "简化模式" + translucent chat strip, hammer/map buttons, bottom nav bar, right march queue bar.
+    _TRAIN_BLOCKED_ZONES: tuple[tuple[int, int, int, int], ...] = (
+        (0, 0, 1280, 105),
+        (0, 105, 140, 150),
+        (0, 500, 130, 220),
+        (0, 565, 310, 155),
+        (630, 615, 650, 105),
+        (1180, 105, 100, 340),
+    )
+
+    def _find_pale_blue_hexes(self, frame: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """Pale-blue/white ring hexagons (Info + Train buttons), as (cx, cy, w, h) in frame pixels."""
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return []
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(hsv, (80, 25, 170), (110, 150, 255))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        out: list[tuple[int, int, int, int]] = []
+        for c in cs:
+            x, y, cw, ch = cv2.boundingRect(c)
+            if not (70 * sx <= cw <= 132 * sx and 78 * sy <= ch <= 138 * sy):
+                continue
+            if cv2.contourArea(c) / float(cw * ch) < 0.55:
+                continue
+            out.append((x + cw // 2, y + ch // 2, cw, ch))
+        return out
+
+    def _has_gold_speedup_beside(self, frame: np.ndarray, train_hex: tuple[int, int, int, int]) -> bool:
+        """True if the middle ring hexagon is the golden Speed-Up arrows (camp is training/upgrading).
+
+        The idle middle button is green (Upgrade); the busy one is gold. Looks at the slot one
+        button pitch (~133px @1280) left of the training hexagon; works even under dark chat shading.
+        """
+        import cv2
+
+        h, w = frame.shape[:2]
+        cx, cy, _bw, _bh = train_hex
+        mx = cx - int(round(133 * w / float(REF_W)))
+        r = int(round(30 * min(w / float(REF_W), h / float(REF_H))))
+        x0, x1, y0, y1 = max(0, mx - r), min(w, mx + r), max(0, cy - r), min(h, cy + r)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return False
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        return float(cv2.inRange(hsv, (12, 110, 110), (30, 255, 255)).mean()) / 255.0 > 0.1
+
+    def _blocked_overlap(self, frame: np.ndarray, hexbox: tuple[int, int, int, int]) -> float:
+        """Fraction (0..1) of a hexagon bbox covered by HUD/chat/nav blocked zones (rule to avoid mis-taps)."""
+        h, w = frame.shape[:2]
+        cx, cy, bw, bh = hexbox
+        x0, y0, x1, y1 = cx - bw // 2, cy - bh // 2, cx + bw // 2, cy + bh // 2
+        area = float(max(1, (x1 - x0) * (y1 - y0)))
+        covered = np.zeros((max(1, y1 - y0), max(1, x1 - x0)), dtype=bool)
+        for zx, zy, zw, zh in self._TRAIN_BLOCKED_ZONES:
+            ax0, ay0 = int(zx * w / REF_W), int(zy * h / REF_H)
+            ax1, ay1 = int((zx + zw) * w / REF_W), int((zy + zh) * h / REF_H)
+            ix0, iy0, ix1, iy1 = max(x0, ax0), max(y0, ay0), min(x1, ax1), min(y1, ay1)
+            if ix1 > ix0 and iy1 > iy0:
+                covered[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = True
+        for zx, zy, zw, zh in self._TRAIN_BLOCKED_ZONES:
+            ax0, ay0 = int(zx * w / REF_W), int(zy * h / REF_H)
+            ax1, ay1 = int((zx + zw) * w / REF_W), int((zy + zh) * h / REF_H)
+            if ax0 <= cx < ax1 and ay0 <= cy < ay1:
+                return 1.0  # button centre itself is covered -> never tap
+        return float(covered.sum()) / area
+
+    def _identify_camp(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None):
+        """Read the blue name ribbon of the selected building -> (camp_key, title_item) or (None, None)."""
+        if items is None:
+            items = self._ocr_items(frame, roi_1280=(80, 100, 1100, 520), min_conf=0.3)
+        levels = [it for it in items if it.center is not None and re.match(r"^(?:等级|等級|Lv\.?|Level)\s*\d+", self._normalize_ocr_text(it.text), re.I)]
+        for key, (pat, _name) in self._CAMP_PATTERNS.items():
+            for it in items:
+                if it.center is None or len(self._normalize_ocr_text(it.text)) > 12:
+                    continue
+                if not re.match(pat, self._normalize_ocr_text(it.text), re.I):
+                    continue
+                if any(abs(lv.center[0] - it.center[0]) < 100 and 15 < lv.center[1] - it.center[1] < 80 for lv in levels):
+                    return key, it
+        return None, None
+
+    def _locate_train_button(self, frame: np.ndarray, title: MatchResult) -> dict:
+        """Rightmost pale-blue ring hexagon below the building ribbon = troop-training entry."""
+        h, w = frame.shape[:2]
+        tx, ty = title.center
+        cands = [b for b in self._find_pale_blue_hexes(frame) if b[1] > ty + 55 * h / REF_H and abs(b[0] - tx) < 520 * w / REF_W]
+        if not cands:
+            return {"hex": None, "busy": False, "blocked": 0.0}
+        right = max(cands, key=lambda b: b[0])
+        row = [b for b in cands if abs(b[1] - right[1]) < 35 * h / REF_H]
+        right = max(row, key=lambda b: b[0])
+        return {"hex": right, "busy": self._has_gold_speedup_beside(frame, right), "blocked": self._blocked_overlap(frame, right)}
+
+    def _nudge_camera_for_hex(self, frame: np.ndarray, hexbox: tuple[int, int, int, int]) -> tuple[int, int]:
+        """Drag the city view so a hex hidden behind HUD/chat lands in a clear area; returns (dx, dy) shift."""
+        h, w = frame.shape[:2]
+        cx, cy, _bw, _bh = hexbox
+        rx, ry = cx * REF_W / float(w), cy * REF_H / float(h)
+        dx = dy = 0
+        if ry > 520:
+            dy = -190
+        elif ry < 170:
+            dy = 150
+        if rx < 160:
+            dx = 170
+        elif rx > 1120:
+            dx = -170
+        if dx == 0 and dy == 0:
+            dy = -160
+        sx, sy = 640, 400
+        self.driver.swipe(int(sx * w / REF_W), int(sy * h / REF_H), int((sx + dx) * w / REF_W), int((sy + dy) * h / REF_H), 450)
+        self._sleep(1.0)
+        return dx, dy
+
+    def _run_training_screen(self, name: str) -> bool:
+        """Inside the training page: tap the Train button (never instant/gem options)."""
+        frame = self._capture()
+        items = self._ocr_items(frame, min_conf=0.3)
+        self._check_safety_guards(frame, items)
+        btns = [
+            it
+            for it in items
+            if it.center is not None
+            and it.center[1] > 330
+            and re.match(r"^(?:训练|訓練|招募|Train)$", self._normalize_ocr_text(it.text), re.I)
+        ]
+        if not btns:
+            self._log("WARN", f"[自动造兵 · {name}] 已进入页面但未找到【训练】按钮，已关闭。")
+            return False
+        btn = max(btns, key=lambda it: (it.center[0], it.center[1]))
+        self._emit_frame(frame, [btn])
+        self.driver.tap(btn.center[0], btn.center[1], jitter=3)
+        self._sleep(1.3)
+        after = self._capture()
+        a_items = self._ocr_items(after, min_conf=0.3)
+        self._check_safety_guards(after, a_items)
+        short = self._find_regex_in_items(a_items, r"资源不足|資源不足|Insufficient|Not\s*Enough|宝石|Gems?")
+        if short is not None:
+            self._log("INFO", f"[自动造兵 · {name}] 资源不足或需宝石补足（{short.text}），不花宝石，已取消。")
+            return False
+        self._log("SUCCESS", f"[自动造兵 · {name}] 已点击【训练】，开始造兵！")
+        return True
+
+    def _train_selected_camp(self, key: str, frame: np.ndarray, title: MatchResult, tap_pos: tuple[int, int]) -> str:
+        """Selected camp with ring open -> click the rightmost blue hex. Returns started|busy|fail."""
+        name = self._CAMP_PATTERNS[key][1]
+        loc = self._locate_train_button(frame, title)
+        hexb = loc["hex"]
+        if hexb is None:
+            self._log("WARN", f"[自动造兵 · {name}] 未识别到右侧蓝色造兵六边形按钮。")
+            return "fail"
+        if loc["busy"]:
+            self._log("INFO", f"[自动造兵 · {name}] 操作栏有金色加速键，说明正在造兵/升级中，跳过。")
+            return "busy"
+        if loc["blocked"] > 0.4:
+            self._log("INFO", f"[自动造兵 · {name}] 造兵按钮被简化模式/聊天栏/底栏遮挡({loc['blocked']:.0%})，先拖动视角避开...")
+            dx, dy = self._nudge_camera_for_hex(frame, hexb)
+            self._camera_panned_train = True
+            bx, by = tap_pos
+            self._tap_ref(max(0, min(REF_W - 1, bx + dx)), max(0, min(REF_H - 1, by + dy)), wait_after=1.1, jitter=3)
+            frame = self._capture()
+            k2, title2 = self._identify_camp(frame)
+            if k2 != key or title2 is None:
+                self._log("WARN", f"[自动造兵 · {name}] 拖动视角后未能重新选中该建筑，跳过。")
+                return "fail"
+            loc = self._locate_train_button(frame, title2)
+            hexb = loc["hex"]
+            if hexb is None or loc["busy"] or loc["blocked"] > 0.4:
+                self._log("WARN", f"[自动造兵 · {name}] 视角调整后造兵按钮仍不可安全点击，跳过。")
+                return "busy" if (loc["busy"]) else "fail"
+        self._emit_frame(frame, [])
+        self.driver.tap(hexb[0], hexb[1], jitter=3)
+        self._log("INFO", f"[自动造兵 · {name}] 点击右侧蓝色造兵六边形 ({hexb[0]}, {hexb[1]})，进入造兵页面...")
+        self._sleep(1.4)
+        ok = self._run_training_screen(name)
+        self._dismiss_popups_safely(2)
+        return "started" if ok else "fail"
+
+    def task_train_troops(self) -> int:
+        """Auto-train in Barracks / Archery Range / Stable / Siege Workshop (lower priority than upgrades)."""
+        self._set_task("自动造兵")
+        wanted = [k for k in self.config.train_camps if k in self._CAMP_PATTERNS]
+        self._log("INFO", f">>> 开始任务：自动造兵（{'、'.join(self._CAMP_PATTERNS[k][1] for k in wanted)}）")
+        if not wanted:
+            return 0
+        self._camera_panned_train = False
+        started = 0
+        pending = list(wanted)
+        self._dismiss_popups_safely(2)
+        self._ensure_home_city()
+
+        def _try_at(pos: tuple[int, int], expect: Optional[str]) -> Optional[str]:
+            self._ring_anchor = pos
+            self._tap_ref(pos[0], pos[1], wait_after=0.9, jitter=3)
+            frame = self._capture()
+            st, win = self.detect_gui_state(frame)
+            if st == "VERIFICATION" and win is not None:
+                self._trigger_verification_pause(frame, win)
+                return None
+            if not self._find_pale_blue_hexes(frame):
+                if st == "WINDOW":
+                    self._dismiss_popups_safely(1)
+                return None
+            items = self._ocr_items(frame, roi_1280=(80, 100, 1100, 520), min_conf=0.3)
+            self._check_safety_guards(frame, items)
+            key, title = self._identify_camp(frame, items)
+            if key is None or title is None:
+                return None
+            self._camp_pos[key] = pos
+            if key not in pending:
+                return key
+            res = self._train_selected_camp(key, frame, title, pos)
+            pending.remove(key)
+            nonlocal started
+            if res == "started":
+                started += 1
+            return key
+
+        for key in list(pending):
+            pos = self._camp_pos.get(key)
+            if pos is None or key not in pending:
+                continue
+            self._check_control()
+            try:
+                if getattr(self, "_camera_panned_train", False):
+                    self._recenter_home_city()
+                    self._camera_panned_train = False
+                self._ensure_home_city()
+                if _try_at(pos, key) != key:
+                    self._camp_pos.pop(key, None)
+            except _BotAborted:
+                raise
+            except Exception as exc:
+                self._log("WARN", f"[自动造兵] {self._CAMP_PATTERNS[key][1]} 执行异常（{exc}），已跳过并继续下一个。")
+                self._recover_between_tasks("自动造兵")
+
+        if pending:
+            pts = self._build_city_scan_points(exclude_positions=list(self._camp_pos.values()))
+            if pts:
+                off = self._train_scan_cursor % len(pts)
+                pts = pts[off:] + pts[:off]
+                self._log("INFO", f"[自动造兵] 还有 {len(pending)} 种兵营未定位，自动巡检主城建筑（读取名称丝带）...")
+                for i, pt in enumerate(pts, start=1):
+                    if not pending:
+                        break
+                    self._check_control()
+                    self._train_scan_cursor = (off + i) % len(pts)
+                    try:
+                        if getattr(self, "_camera_panned_train", False):
+                            self._recenter_home_city()
+                            self._camera_panned_train = False
+                        self._ensure_home_city()
+                        _try_at(pt, None)
+                        if pending:
+                            self._dismiss_popups_safely(1)
+                    except _BotAborted:
+                        raise
+                    except Exception as exc:
+                        self._log("WARN", f"[自动造兵] 巡检点 ({pt[0]}, {pt[1]}) 异常（{exc}），已跳过。")
+                        self._recover_between_tasks("自动造兵")
+
+        if getattr(self, "_camera_panned_train", False):
+            self._recenter_home_city()
+            self._camera_panned_train = False
+        self._dismiss_popups_safely(2)
+        self.last_trained_count = started
+        if started:
+            self._log("SUCCESS", f"[自动造兵] 本轮共启动 {started} 个兵营造兵。")
+        else:
+            self._log("INFO", "[自动造兵] 本轮没有启动造兵（可能都在忙、资源不足或未找到对应建筑）。")
+        return started
+
     def _find_city_help_bubble(self, frame: np.ndarray) -> Optional[MatchResult]:
         """Locate a floating Alliance Help / Request Help handshake bubble in Home City."""
         roi_city = (80, 100, 1120, 560)
@@ -3068,6 +3359,15 @@ class RoKTaskBot:
                             any_action_succeeded = True
                     else:
                         summary_parts.append("科技研究: 已跳过(异常)")
+                if self.config.enable_train:
+                    ok, tr_val = self._run_task_safely("自动造兵", self.task_train_troops)
+                    if ok:
+                        tr_cnt = int(tr_val or 0)
+                        summary_parts.append(f"自动造兵: {tr_cnt}处")
+                        if tr_cnt > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("自动造兵: 已跳过(异常)")
                 if self.config.enable_alliance_request:
                     ok, req_val = self._run_task_safely("联盟求助", self.task_request_alliance_help)
                     if ok:
