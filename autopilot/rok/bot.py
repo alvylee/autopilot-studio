@@ -3850,6 +3850,14 @@ class RoKTaskBot:
 
             # Check if Academy itself is busy/upgrading or if 1st tap only collected a finished research bubble
             bar_items = self._filter_items_in_roi(chk_frame, chk_items, roi_1280=(140, 470, 1000, 250))
+            hexes = self._find_pale_blue_hexes(chk_frame)
+            if any(self._has_gold_speedup_right_of_info(chk_frame, hx) for hx in hexes):
+                self._log("INFO", "[自动科技] 检测到学院操作环出现黄色【加速 >>】按钮（正在研究科技或升级中），跳过本轮。")
+                self._deselect_building()
+                if self.config.enable_alliance_request:
+                    self._tap_visible_help_bubbles(max_taps=2, log_prefix="[自动科技·联盟求助]")
+                return False
+
             busy_bar = self._find_regex_in_items(bar_items, r"加速|Speed\s*Up|升级中|Upgrading|研究中|Researching")
             if busy_bar is not None:
                 self._log("INFO", f"[自动科技] 学院操作栏显示【{busy_bar.text}】（正在升级或研究中），跳过本轮。")

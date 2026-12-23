@@ -2601,3 +2601,25 @@ def test_find_green_hex_upgrade_ignores_small_tech_research_icon() -> None:
     hit = bot._find_green_hex_upgrade(frame, roi_1280=(0, 100, 1280, 620))
     assert hit is not None
     assert abs(hit.center[0] - 640) <= 10 and abs(hit.center[1] - 560) <= 10
+
+
+def test_upgrade_tech_skips_when_gold_speedup_hex_visible() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig(enable_alliance_request=False))
+    bot._get_effective_academy_pos = MagicMock(return_value=(520, 440))
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=True)
+    bot._deselect_building = MagicMock(return_value=True)
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._find_city_idle_bubbles = MagicMock(return_value={})
+    bot._tap_calibrated_building = MagicMock(return_value=(520, 440))
+    bot._ocr_items = MagicMock(return_value=[])
+    bot._check_safety_guards = MagicMock()
+    bot._read_selected_building_name = MagicMock(return_value="学院")
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(460, 450, 96, 104)])
+    bot._has_gold_speedup_right_of_info = MagicMock(return_value=True)
+    bot._open_academy_research_panel = MagicMock(return_value=True)
+
+    assert bot.task_upgrade_tech() is False
+    bot._deselect_building.assert_called_once()
+    bot._open_academy_research_panel.assert_not_called()
