@@ -4497,18 +4497,23 @@ class RoKTaskBot:
         if getattr(self, "_canonical_home_frame", None) is None and not getattr(self, "_camera_dirty", False):
             self._canonical_home_frame = self._capture()
 
-        def _try_at(pos: tuple[int, int], expect: Optional[str], use_direct_offset: bool = False) -> Optional[str]:
+        def _try_at(
+            pos: tuple[int, int],
+            expect: Optional[str],
+            use_direct_offset: bool = False,
+            canonical_pos: Optional[tuple[int, int]] = None,
+        ) -> Optional[str]:
             self._ring_anchor = pos
             if expect is not None:
                 if use_direct_offset:
                     moved = self._bring_point_to_safe_center(pos, max_steps=2, reason="自动造兵")
                     tap_x, tap_y = moved if moved is not None else pos
-                    self._tap_ref(tap_x, tap_y, wait_after=1.0, jitter=3)
+                    actual_pt = self._tap_ref(tap_x, tap_y, wait_after=1.0, jitter=3)
                     self._camera_dirty = True
                 else:
-                    self._tap_calibrated_building(pos, reason="自动造兵", wait_after=1.0, jitter=3)
+                    actual_pt = self._tap_calibrated_building(pos, reason="自动造兵", wait_after=1.0, jitter=3)
             else:
-                self._tap_ref(pos[0], pos[1], wait_after=0.9, jitter=3)
+                actual_pt = self._tap_ref(pos[0], pos[1], wait_after=0.9, jitter=3)
                 self._camera_dirty = True
             frame = self._capture()
             st, win = self.detect_gui_state(frame)
@@ -4516,10 +4521,15 @@ class RoKTaskBot:
                 self._trigger_verification_pause(frame, win)
                 return None
             if not self._find_pale_blue_hexes(frame) and not self._has_partial_bottom_hex(frame):
+                if expect is not None:
+                    self._log(
+                        "INFO",
+                        f"[自动造兵 · {self._CAMP_PATTERNS[expect][1]}] 点击 {actual_pt} 后未弹出操作六边形（可能点偏或气泡吸收）。",
+                    )
                 if st == "WINDOW":
                     self._dismiss_popups_safely(1)
                 return None
-            items = self._ocr_items(frame, roi_1280=(80, 100, 1100, 520), min_conf=0.3)
+            items = self._ocr_items(frame, roi_1280=(80, 55, 1100, 565), min_conf=0.3)
             self._check_safety_guards(frame, items)
             key, title = self._identify_camp(frame, items)
             if key is None or title is None:
@@ -4540,9 +4550,11 @@ class RoKTaskBot:
                         return None
                 else:
                     return None
-            self._camp_pos[key] = pos
+            save_pos = canonical_pos if canonical_pos is not None else pos
+            if not use_direct_offset or canonical_pos is not None:
+                self._camp_pos[key] = save_pos
+                self._persist_camp_pos_to_profile(key, save_pos)
             self._camp_miss_count[key] = 0
-            self._persist_camp_pos_to_profile(key, pos)
             if key not in pending:
                 return key
             res = self._train_selected_camp(key, frame, title, pos)
@@ -4582,16 +4594,21 @@ class RoKTaskBot:
                     if self._sync_camera_offset_from_canonical(reason="自动造兵"):
                         self._camera_panned_train = False
                         target_pos = (
-                            int(round(max(20, min(REF_W - 20, pos[0] + self._cam_dx)))),
-                            int(round(max(20, min(REF_H - 20, pos[1] + self._cam_dy)))),
+                            int(round(pos[0] + self._cam_dx)),
+                            int(round(pos[1] + self._cam_dy)),
                         )
                         use_direct = True
-                matched = _try_at(target_pos, key, use_direct_offset=use_direct)
+                matched = _try_at(
+                    target_pos,
+                    key,
+                    use_direct_offset=use_direct,
+                    canonical_pos=pos,
+                )
                 if matched != key and use_direct:
                     self._log("INFO", f"[自动造兵 · {self._CAMP_PATTERNS[key][1]}] 直达点击未命中，回退切图复位后重试...")
                     self._recenter_home_city(reason="自动造兵")
                     self._camera_panned_train = False
-                    matched = _try_at(pos, key, use_direct_offset=False)
+                    matched = _try_at(pos, key, use_direct_offset=False, canonical_pos=pos)
                 if matched != key:
                     misses = self._camp_miss_count.get(key, 0) + 1
                     self._camp_miss_count[key] = misses
@@ -5295,7 +5312,7 @@ class RoKTaskBot:
         patch = frame[y0:y1, x0:x1]
         hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
         bluish = cv2.inRange(hsv, (90, 25, 120), (130, 255, 255))
-        if cv2.countNonZero(bluish) / float(bluish.size) < 0.20:
+        if cv2.countNonZero(bluish) / float(bluish.size) < 0.14:
             return None
         return MatchResult(
             found=True,
@@ -5352,7 +5369,7 @@ class RoKTaskBot:
 
         tx, ty = tavern_pos
         self._ring_anchor = (tx, ty)
-        self._tap_calibrated_building((tx, ty), reason="招募", wait_after=1.1, jitter=4)
+        actual_pt = self._tap_calibrated_building((tx, ty), reason="招募", wait_after=1.1, jitter=4)
         chk_frame = self._capture()
         chk_items = self._ocr_items(chk_frame)
         self._check_safety_guards(chk_frame, chk_items)
@@ -5361,14 +5378,17 @@ class RoKTaskBot:
         if selected_name and not re.search(r"酒馆|Tavern", selected_name, re.I):
             self._log(
                 "WARN",
-                f"[招募] 误点到了【{selected_name}】（目标应为【酒馆】），已取消选中并跳过本轮。",
+                f"[招募] 误点到了【{selected_name}】（目标应为【酒馆】，实际点击 {actual_pt}），已取消选中并跳过本轮。",
             )
             self._deselect_building()
             return 0
 
         rec_hex = self._find_blue_hex_recruit(chk_frame)
         if rec_hex is None or rec_hex.center is None:
-            self._log("WARN", "[招募] 未在酒馆操作环检测到蓝色放大镜【招募】按钮，跳过本轮。")
+            self._log(
+                "WARN",
+                f"[招募] 未在酒馆操作环检测到蓝色放大镜【招募】按钮（选中建筑: {selected_name or '未识别'}，实际点击: {actual_pt}），跳过本轮。",
+            )
             self._deselect_building()
             return 0
 

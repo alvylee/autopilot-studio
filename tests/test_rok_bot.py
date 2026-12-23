@@ -2552,3 +2552,33 @@ def test_tavern_recruit_opens_free_blue_chest_and_closes() -> None:
     bot._tap_calibrated_building.assert_called_once()
     assert driver.tap.call_count == 2  # 1 recruit hex + 1 free blue '开启'
     bot._dismiss_popups_safely.assert_called()
+
+
+def test_train_direct_offset_preserves_canonical_camp_pos() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig(train_camps=("barracks",)))
+    bot._ensure_home_city = MagicMock(return_value=True)
+    bot._detect_idle_zzz_multiframe = MagicMock(return_value=[])
+    bot._sync_camera_offset_from_canonical = MagicMock(return_value=True)
+    bot._cam_dx = 230.0
+    bot._cam_dy = 195.0
+    bot._camera_dirty = True
+    bot._camp_pos = {"barracks": (427, 407)}
+    bot._bring_point_to_safe_center = MagicMock(return_value=(640, 360))
+    bot._tap_ref = MagicMock(return_value=(640, 360))
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot.detect_gui_state = MagicMock(return_value=("HOME", None))
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(500, 500), (640, 500)])
+    bot._ocr_items = MagicMock(return_value=[])
+    bot._check_safety_guards = MagicMock()
+    title = MatchResult(found=True, rect=Rect(300, 120, 120, 40), confidence=0.95, text="兵营")
+    bot._identify_camp = MagicMock(return_value=("barracks", title))
+    bot._persist_camp_pos_to_profile = MagicMock()
+    bot._train_selected_camp = MagicMock(return_value="started")
+    bot._dismiss_popups_safely = MagicMock()
+    bot._train_scan_done_once = True
+
+    started = bot.task_train_troops()
+    assert started == 1
+    assert bot._camp_pos["barracks"] == (427, 407)
+    bot._persist_camp_pos_to_profile.assert_called_once_with("barracks", (427, 407))
