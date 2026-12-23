@@ -1,6 +1,6 @@
 # AutoPilot Studio — 核心依赖
 PySide6>=6.7.0
-opencv-python>=4.9.0
+opencv-python-headless>=4.9.0
 numpy>=1.26.0
 Pillow>=10.2.0
 rapidocr-onnxruntime>=1.3.24

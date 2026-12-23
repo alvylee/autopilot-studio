@@ -178,3 +178,38 @@ def test_motion_hotspot_detector() -> None:
     # Identical static frames -> should NOT trigger
     assert not find_motion_hotspot(frame1, frame1.copy()).found
 
+
+
+def test_ocr_engine_caps_rapidocr_threads_with_fallback(monkeypatch) -> None:
+    import sys
+    import types
+    from autopilot.vision.ocr import OCREngine
+
+    calls: list[dict] = []
+
+    class _FakeRapidOCR:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+    fake_mod = types.SimpleNamespace(RapidOCR=_FakeRapidOCR)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_mod)
+
+    eng = OCREngine()
+    assert eng.is_available is True
+    assert eng.backend_name == "rapidocr-onnxruntime"
+    assert calls == [{"intra_op_num_threads": 2, "inter_op_num_threads": 1}]
+
+    # Older RapidOCR without thread kwargs falls back cleanly
+    fallback_calls: list[tuple] = []
+
+    class _LegacyRapidOCR:
+        def __init__(self):
+            fallback_calls.append(())
+
+    fake_legacy = types.SimpleNamespace(RapidOCR=_LegacyRapidOCR)
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_legacy)
+
+    eng2 = OCREngine()
+    assert eng2.is_available is True
+    assert eng2.backend_name == "rapidocr-onnxruntime"
+    assert len(fallback_calls) == 1

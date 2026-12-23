@@ -104,7 +104,7 @@ class MainWindow(QMainWindow):
         self._worker: Optional[WorkflowWorker | SceneWorker | RoKTaskWorker] = None
 
         self._refresh_timer = QTimer(self)
-        self._refresh_timer.setInterval(1000)
+        self._refresh_timer.setInterval(2500)
         self._refresh_timer.timeout.connect(self._on_auto_refresh_tick)
         self._consecutive_refresh_failures = 0
         self._max_refresh_failures = 3
@@ -605,6 +605,7 @@ class MainWindow(QMainWindow):
 
         self._log_view = QTextEdit()
         self._log_view.setReadOnly(True)
+        self._log_view.document().setMaximumBlockCount(1000)
         self._log_view.setStyleSheet("font-family: Consolas, 'Courier New', monospace; font-size: 12px;")
         layout.addWidget(self._log_view, 1)
         return panel

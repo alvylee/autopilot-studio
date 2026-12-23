@@ -35,7 +35,10 @@ class OCREngine:
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-            self._engine = RapidOCR()
+            try:
+                self._engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
+            except TypeError:
+                self._engine = RapidOCR()
             self._backend_name = "rapidocr-onnxruntime"
             return
         except Exception as exc:
