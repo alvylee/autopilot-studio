@@ -2277,6 +2277,7 @@ def test_manual_calibration_ensures_home_city_before_opening_dialog() -> None:
     bot._run_task_safely = MagicMock(return_value=(True, prof))
     bot._dismiss_popups_safely = MagicMock(side_effect=lambda *_: order.append("dismiss"))
     bot._ensure_home_city = MagicMock(side_effect=lambda: order.append("ensure_home") or True)
+    bot._recenter_home_city = MagicMock(side_effect=lambda reason="": order.append("recenter"))
     bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
     bot.detect_gui_state = MagicMock(return_value=("HOME", None))
     bot._check_control = MagicMock(side_effect=InterruptedError("stop loop"))
@@ -2286,7 +2287,7 @@ def test_manual_calibration_ensures_home_city_before_opening_dialog() -> None:
     except InterruptedError:
         pass
 
-    assert order == ["dismiss", "ensure_home", "calibration"]
+    assert order == ["dismiss", "ensure_home", "recenter", "calibration"]
 
 
 def test_manual_calibration_skipped_when_not_in_home_city() -> None:

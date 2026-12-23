@@ -194,7 +194,7 @@ class RoKTaskBot:
     """Hybrid template + OCR, resolution-adaptive Rise of Kingdoms task orchestrator."""
 
     # Central clear box (1280x720 ref) where a building's ribbon AND 3-hex ring stay free of all HUD overlays
-    _SAFE_TAP_RECT_1280: tuple[int, int, int, int] = (360, 220, 920, 470)  # (x0, y0, x1, y1)
+    _SAFE_TAP_RECT_1280: tuple[int, int, int, int] = (240, 180, 920, 500)  # (x0, y0, x1, y1)
     _SAFE_CENTER_TARGET_1280: tuple[int, int] = (640, 340)
 
     # HUD regions masked out (set to 0) when measuring real map translation via ORB
@@ -5410,9 +5410,16 @@ class RoKTaskBot:
 
         rec_hex = self._find_blue_hex_recruit(chk_frame)
         if rec_hex is None or rec_hex.center is None:
+            pale_cnt = len(self._find_pale_blue_hexes(chk_frame))
+            has_green = self._find_green_hex_upgrade(chk_frame, roi_1280=(0, 100, 1280, 620)) is not None
+            sample_ocr = ", ".join(
+                t for t in (self._normalize_ocr_text(it.text) for it in chk_items) if t
+            )[:80]
             self._log(
                 "WARN",
-                f"[招募] 未在酒馆操作环检测到蓝色放大镜【招募】按钮（选中建筑: {selected_name or '未识别'}，实际点击: {actual_pt}），跳过本轮。",
+                f"[招募] 未在酒馆操作环检测到蓝色放大镜【招募】按钮（选中建筑: {selected_name or '未识别'}，"
+                f"实际点击: {actual_pt}，原始标定: {tavern_pos}，绿六边形: {'有' if has_green else '无'}，"
+                f"浅蓝六边形: {pale_cnt}个，画面文字: {sample_ocr or '无'}），跳过本轮。",
             )
             self._deselect_building()
             return 0
@@ -5676,6 +5683,8 @@ class RoKTaskBot:
                         self._set_task("切换至主城准备标定建筑")
                         self._dismiss_popups_safely(2)
                         in_home = self._ensure_home_city()
+                        if in_home:
+                            self._recenter_home_city(reason="首次建档")
                         post_state, _ = self.detect_gui_state(self._capture())
                         if not in_home or post_state == "MAP":
                             self._log(
