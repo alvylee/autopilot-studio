@@ -78,7 +78,9 @@ class SimpleModePanel(QWidget):
 
         layout.addWidget(self._build_step1_connect_card())
         layout.addWidget(self._build_step2_rok_tasks_card())
-        layout.addWidget(self._build_optional_recorder_card())
+        recorder_card = self._build_optional_recorder_card()
+        recorder_card.setVisible(False)
+        layout.addWidget(recorder_card)
 
         outer.addWidget(self._build_step3_footer())
         self._load_user_config()
@@ -140,10 +142,7 @@ class SimpleModePanel(QWidget):
         sub_row.setSpacing(6)
         btn_manual = QPushButton("手动填端口 / 选 adb")
         btn_manual.clicked.connect(lambda: self.request_manual_adb.emit())
-        btn_demo = QPushButton("内置演示体验")
-        btn_demo.clicked.connect(lambda: self.request_connect_demo.emit())
         sub_row.addWidget(btn_manual)
-        sub_row.addWidget(btn_demo)
         vbox.addLayout(sub_row)
         return card
 
@@ -304,7 +303,7 @@ class SimpleModePanel(QWidget):
         u_lay.addWidget(self._building_pos_lbl)
 
         self._cb_upgrade_auto_scan = QCheckBox("空队列时自动巡检当前视野内其他建筑（不拖镜头）")
-        self._cb_upgrade_auto_scan.setChecked(False)
+        self._cb_upgrade_auto_scan.setChecked(True)
         self._cb_upgrade_auto_scan.setStyleSheet("color: #0F172A; font-size: 11px; font-weight: 600;")
         self._cb_upgrade_auto_scan.setToolTip(
             "优先升你指定的建筑（如主城+前置链）；如果队列还空着或未指定任何建筑，自动按安全网格逐个点选城内可见建筑尝试升级"
@@ -359,7 +358,7 @@ class SimpleModePanel(QWidget):
         # 3c. Troop training (Barracks / Archery Range / Stable / Siege Workshop) - lower priority than upgrades
         tr_box, tr_lay = self._make_task_row_box()
         self._cb_train = QCheckBox("自动造兵（兵营 / 靶场 / 马厩 / 攻城武器厂）")
-        self._cb_train.setChecked(False)
+        self._cb_train.setChecked(True)
         self._cb_train.setStyleSheet("font-weight: 700; color: #0F172A;")
         self._cb_train.stateChanged.connect(lambda _s: self._save_user_config())
         tr_lay.addWidget(self._cb_train)

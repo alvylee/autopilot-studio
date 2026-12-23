@@ -2468,13 +2468,14 @@ def test_set_gather_search_level_skips_blind_pm_spam_when_ocr_none() -> None:
     frame = np.zeros((720, 1280, 3), dtype=np.uint8)
     bot._capture = MagicMock(return_value=frame)
     bot._sleep = MagicMock()
+    bot._emit_frame = MagicMock()
     bot._read_search_panel_level = MagicMock(return_value=None)
     bot._match_search_pm_button = MagicMock(
         return_value=MatchResult(found=True, rect=Rect(300, 400, 32, 32), confidence=0.95)
     )
 
     assert bot._set_gather_search_level(4, POS_TAB_FOOD) is None
-    driver.tap.assert_not_called()
+    assert driver.tap.call_count == 1
 
 
 def test_chat_drawer_detection_and_dismiss_via_collapse_tab() -> None:
@@ -2582,3 +2583,21 @@ def test_train_direct_offset_preserves_canonical_camp_pos() -> None:
     assert started == 1
     assert bot._camp_pos["barracks"] == (427, 407)
     bot._persist_camp_pos_to_profile.assert_called_once_with("barracks", (427, 407))
+
+
+def test_find_green_hex_upgrade_ignores_small_tech_research_icon() -> None:
+    import cv2
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Small ~36x36 green square tech badge (like '灌溉' floating over Academy at (843, 192))
+    green_bgr = cv2.cvtColor(np.uint8([[[60, 180, 190]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    frame[174:210, 825:861] = green_bgr
+    frame[186:198, 839:847] = (240, 240, 240)
+    assert bot._find_green_hex_upgrade(frame, roi_1280=(0, 100, 1280, 620)) is None
+
+    # Real large green upgrade hexagon (r=32 -> ~64x64) is still detected
+    _draw_green_hex_upgrade(frame, 640, 560, r=32)
+    hit = bot._find_green_hex_upgrade(frame, roi_1280=(0, 100, 1280, 620))
+    assert hit is not None
+    assert abs(hit.center[0] - 640) <= 10 and abs(hit.center[1] - 560) <= 10

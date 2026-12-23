@@ -504,6 +504,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(btn_cap)
 
         self._auto_refresh_cb = QCheckBox("自动刷新")
+        self._auto_refresh_cb.setChecked(True)
         self._auto_refresh_cb.toggled.connect(self._on_auto_refresh_toggled)
         bar.addWidget(self._auto_refresh_cb)
         layout.addLayout(bar)

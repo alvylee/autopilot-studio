@@ -124,13 +124,13 @@ class RoKConfig:
     upgrade_attempts: int = 2
     upgrade_building_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord picked by user (e.g. City Hall)
     upgrade_building_positions: list[tuple[int, int]] = field(default_factory=list)
-    upgrade_auto_scan: bool = False  # Default off to avoid blind 22-point city taps; enable explicitly in UI
+    upgrade_auto_scan: bool = True
 
     enable_tech: bool = False
     tech_priority: str = "economy"  # "economy" | "military" | "cycle"
     tech_academy_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord of Academy
 
-    enable_train: bool = False
+    enable_train: bool = True
     train_camps: tuple[str, ...] = ("barracks", "archery", "stable", "siege")
 
     enable_quests: bool = True
@@ -1267,7 +1267,7 @@ class RoKTaskBot:
                 self._log("INFO", f"[野外采集] 搜索面板已处于最高矿级（Lv.{cur_lv}）。")
                 return cur_lv
             # OCR-bounded tap cap: avoid hammering '+' when level is already high or OCR returns None.
-            max_taps = max(1, 7 - cur_lv) if cur_lv is not None else 3
+            max_taps = max(1, 7 - cur_lv) if cur_lv is not None else 1
             taps = 0
             consecutive_none = 0
             used_tpl_inc = False
@@ -1351,11 +1351,26 @@ class RoKTaskBot:
             )
             return cur_lv
 
-        # OCR couldn't read current level: avoid blind 6x '-' + (desired-1)x '+' tapping spam.
-        self._log(
-            "WARN",
-            f"[野外采集] 未能识别当前矿点等级，跳过盲目连点加减号，直接按当前等级搜索（目标 Lv.{desired}）。",
-        )
+        # OCR couldn't read current level: tap '+' (for high target) or '-' (for low target) once only.
+        if inc_hit is None and dec_hit is None:
+            self._log("WARN", f"[野外采集] 未能识别当前矿点等级且未找到 +/- 按钮，直接搜索（目标 Lv.{desired}）。")
+            return None
+        kind = "inc" if desired >= 4 else "dec"
+        btn = inc_hit if kind == "inc" else dec_hit
+        if btn is None:
+            btn = dec_hit if kind == "inc" else inc_hit
+            kind = "dec" if kind == "inc" else "inc"
+        if btn is not None and btn.center is not None:
+            self._emit_frame(frame, [btn])
+            self.driver.tap(btn.center[0], btn.center[1], jitter=2)
+            self._sleep(0.28)
+            symbol = "+" if kind == "inc" else "-"
+            self._log(
+                "INFO",
+                f"[野外采集] 未能识别当前矿点等级，仅点击 1 次 {symbol} 号后搜索（目标 Lv.{desired}）。",
+            )
+            after_frame = self._capture()
+            return self._read_search_panel_level(after_frame, tab_pos)
         return None
 
     def _parse_march_time_seconds(self, items: list[MatchResult]) -> Optional[int]:
@@ -2440,8 +2455,10 @@ class RoKTaskBot:
 
         s = min(w / float(REF_W), h / float(REF_H))
         s2 = (w / float(REF_W)) * (h / float(REF_H))
-        min_dim, max_dim = 26 * s, 135 * s
-        min_area, max_area = 550 * s2, 16000 * s2
+        # Reject tiny floating green icons (e.g. ~36x36 Academy '灌溉' research badge, ~1300 px^2)
+        # while keeping real building-ring upgrade hexagons (~64..120px, >=2400 px^2).
+        min_dim, max_dim = 52 * s, 135 * s
+        min_area, max_area = 2400 * s2, 16000 * s2
         erode_k = max(3, int(round(3 * s))) | 1
         erode_kernel = np.ones((erode_k, erode_k), np.uint8)
         contours, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
