@@ -249,6 +249,7 @@ class RoKTaskBot:
         self._camera_dirty: bool = False
         self._cam_dx: float = 0.0
         self._cam_dy: float = 0.0
+        self._canonical_home_frame: Optional[np.ndarray] = None
 
     # --- Lifecycle controls ---
 
@@ -1952,30 +1953,33 @@ class RoKTaskBot:
             res_name, tab_pos = resource_tabs.get(res_key, ("农田/粮食", POS_TAB_FOOD))
             squad_target_level = int(self.config.gather_level)
             prev_timeout_lv: Optional[int] = None
+            direct_research = False
 
             for dist_retry in range(3):
                 self._check_control()
                 if dist_retry == 0:
                     self._log("INFO", f"[野外采集 第{r + 1}/{self.config.gather_rounds}队] 正在搜索【{res_name}】...")
 
-                # 1. Check right-side march queue bar before searching (works in BOTH Home City and World Map!)
-                pre_frame = self._capture()
-                pre_state, _ = self.detect_gui_state(pre_frame)
-                checked_map_queue = False
-                if pre_state in ("HOME", "MAP"):
-                    is_full, _q_pre = self._check_march_queue_status(pre_frame, "[野外采集]")
-                    if is_full:
-                        all_queues_full = True
-                        break
-                    if pre_state == "MAP":
-                        checked_map_queue = True
+                # 1. Check right-side march queue bar before searching (skip when directly re-searching after march-time limit)
+                checked_map_queue = direct_research
+                if not direct_research:
+                    pre_frame = self._capture()
+                    pre_state, _ = self.detect_gui_state(pre_frame)
+                    if pre_state in ("HOME", "MAP"):
+                        is_full, _q_pre = self._check_march_queue_status(pre_frame, "[野外采集]")
+                        if is_full:
+                            all_queues_full = True
+                            break
+                        if pre_state == "MAP":
+                            checked_map_queue = True
 
-                # Recenter camera on Home City after previous map pans so searches radiate from our city
-                if camera_drifted:
+                # Recenter camera on Home City after previous map pans (SKIP when adjusting level for direct re-search)
+                if camera_drifted and not direct_research:
                     self._log("INFO", "[野外采集] 返回主城重置搜索圆心，优先查找主城附近矿点...")
                     self._ensure_home_city()
                     camera_drifted = False
                     checked_map_queue = False
+                direct_research = False
 
                 # 2. Switch to World Map first and verify right-side queue bar BEFORE tapping Magnifier
                 if not checked_map_queue and self._ensure_world_map():
@@ -2150,7 +2154,7 @@ class RoKTaskBot:
                         mm, ss = divmod(march_sec, 60)
                         self._log(
                             "WARN",
-                            f"[野外采集] 目标【{res_name}】单程行军 {mm:02d}:{ss:02d} 超过上限 {max_m:g} 分钟，取消出征并调整等级重搜 ({dist_retry + 1}/3)...",
+                            f"[野外采集] 目标【{res_name}】单程行军 {mm:02d}:{ss:02d} 超过上限 {max_m:g} 分钟，留在野外直接调等级重搜 ({dist_retry + 1}/3)...",
                         )
                         self._dismiss_popups_safely(3)
                         prev_timeout_lv = active_lv
@@ -2162,6 +2166,8 @@ class RoKTaskBot:
                             squad_target_level -= 1
                         else:
                             squad_target_level = 5
+                        direct_research = True
+                        camera_drifted = False
                         continue
 
                 # Tap "March / 行军 / 出征" (template + relaxed OCR + fallback (960, 620))
@@ -2564,11 +2570,35 @@ class RoKTaskBot:
             self._camera_dirty = False
             self._cam_dx = 0.0
             self._cam_dy = 0.0
+            self._canonical_home_frame = self._capture()
 
     def _ensure_canonical_view(self, reason: str = "", force: bool = False) -> None:
         """Reset camera to canonical Home City center if a prior building tap may have auto-panned it."""
         if force or getattr(self, "_camera_dirty", False):
             self._recenter_home_city(reason=reason)
+
+    def _sync_camera_offset_from_canonical(self, reason: str = "") -> bool:
+        """Measure current camera offset against _canonical_home_frame via ORB without toggling MAP<->HOME.
+
+        Returns True when (_cam_dx, _cam_dy) is refreshed with high confidence (inliers >= 15).
+        """
+        canon = getattr(self, "_canonical_home_frame", None)
+        if canon is None:
+            return False
+        cur = self._capture()
+        res = self._measure_camera_shift(canon, cur, min_inliers=15)
+        if res is None:
+            return False
+        real_dx, real_dy, inliers = res
+        self._cam_dx = real_dx
+        self._cam_dy = real_dy
+        self._camera_dirty = False
+        tag = f"[{reason}] " if reason else "[视角同步] "
+        self._log(
+            "INFO",
+            f"{tag}已通过 ORB 直接测得当前镜头偏移 ({real_dx:+.1f}, {real_dy:+.1f}) [inliers={inliers}]，跳过切图复位。",
+        )
+        return True
 
     def _build_camera_mask(
         self,
@@ -4348,11 +4378,19 @@ class RoKTaskBot:
         self._sync_camp_pos_from_profile()
         self._dismiss_popups_safely(2)
         self._ensure_home_city()
+        if getattr(self, "_canonical_home_frame", None) is None and not getattr(self, "_camera_dirty", False):
+            self._canonical_home_frame = self._capture()
 
-        def _try_at(pos: tuple[int, int], expect: Optional[str]) -> Optional[str]:
+        def _try_at(pos: tuple[int, int], expect: Optional[str], use_direct_offset: bool = False) -> Optional[str]:
             self._ring_anchor = pos
             if expect is not None:
-                self._tap_calibrated_building(pos, reason="自动造兵", wait_after=1.0, jitter=3)
+                if use_direct_offset:
+                    moved = self._bring_point_to_safe_center(pos, max_steps=2, reason="自动造兵")
+                    tap_x, tap_y = moved if moved is not None else pos
+                    self._tap_ref(tap_x, tap_y, wait_after=1.0, jitter=3)
+                    self._camera_dirty = True
+                else:
+                    self._tap_calibrated_building(pos, reason="自动造兵", wait_after=1.0, jitter=3)
             else:
                 self._tap_ref(pos[0], pos[1], wait_after=0.9, jitter=3)
                 self._camera_dirty = True
@@ -4421,11 +4459,23 @@ class RoKTaskBot:
                 continue
             self._check_control()
             try:
-                if getattr(self, "_camera_panned_train", False):
-                    self._recenter_home_city()
-                    self._camera_panned_train = False
                 self._ensure_home_city()
-                matched = _try_at(pos, key)
+                use_direct = False
+                target_pos = pos
+                if getattr(self, "_camera_dirty", False) or getattr(self, "_camera_panned_train", False):
+                    if self._sync_camera_offset_from_canonical(reason="自动造兵"):
+                        self._camera_panned_train = False
+                        target_pos = (
+                            int(round(max(20, min(REF_W - 20, pos[0] + self._cam_dx)))),
+                            int(round(max(20, min(REF_H - 20, pos[1] + self._cam_dy)))),
+                        )
+                        use_direct = True
+                matched = _try_at(target_pos, key, use_direct_offset=use_direct)
+                if matched != key and use_direct:
+                    self._log("INFO", f"[自动造兵 · {self._CAMP_PATTERNS[key][1]}] 直达点击未命中，回退切图复位后重试...")
+                    self._recenter_home_city(reason="自动造兵")
+                    self._camera_panned_train = False
+                    matched = _try_at(pos, key, use_direct_offset=False)
                 if matched != key:
                     misses = self._camp_miss_count.get(key, 0) + 1
                     self._camp_miss_count[key] = misses
@@ -4810,21 +4860,20 @@ class RoKTaskBot:
             if not self._deselect_building():
                 self._log("WARN", "[城内采集] 未能清除上一个建筑选中环，跳过本次缓存点击以防误触。")
                 continue
-            self._tap_ref(pt[0], pt[1], wait_after=0.65)
+            self._tap_calibrated_building(pt, reason="城内采集", wait_after=0.85, jitter=3)
             frame = self._capture()
             det_key, title = self._identify_city_resource(frame)
             if det_key == key and title is not None:
                 if self._collect_selected_resource(key, title, frame):
                     collected_keys.add(key)
             else:
-                self._log("WARN", f"[城内采集] 缓存坐标 {pt} 未识别为【{self._CITY_RES_PATTERNS[key][1]}】，已忽略。")
-                self._city_resource_pos.pop(key, None)
+                self._log("WARN", f"[城内采集] 缓存坐标 {pt} 未识别为【{self._CITY_RES_PATTERNS[key][1]}】，保留档案坐标并跳过。")
             # 无论成功或失败，点完必须彻底清环/关弹窗！
             self._deselect_building()
 
-        # 2) One-time discovery scan (only if never scanned before and targets still missing)
+        # 2) One-time discovery scan (only when NO bubbles collected AND NO cached/calibrated coords exist yet)
         missing_keys = [k for k in target_keys if k not in collected_keys]
-        if missing_keys and not self._city_collect_scanned_once:
+        if missing_keys and not self._city_collect_scanned_once and not known_pos and not collected_keys:
             self._log("INFO", f"[城内采集] 首次定位缺失资源建筑：{missing_keys}（定位完成后不再盲扫）")
             for x, y in self._build_city_scan_points():
                 if all(k in collected_keys for k in target_keys):
@@ -4852,6 +4901,11 @@ class RoKTaskBot:
             prof = getattr(self, "current_profile", None)
             if prof is not None:
                 self.profile_store.save_profile(prof)
+        elif missing_keys:
+            self._log(
+                "INFO",
+                f"[城内采集] 本轮未采集到 {missing_keys}（可能已收空、坐标偏移或未校准），跳过 22 点盲扫以免误点其他建筑。",
+            )
 
         self._last_city_collect_ts = time.monotonic()
         self._log(

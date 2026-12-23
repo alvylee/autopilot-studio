@@ -1172,7 +1172,8 @@ def test_gather_raises_from_lv1_to_high_level_and_rejects_far_march(monkeypatch)
     dispatched = bot.task_gather_resource()
     assert dispatched == 1
     assert state["marched_levels"] == [5]
-    assert state["recenter_calls"] >= 1
+    # Stay directly on World Map and lower level to re-search without bouncing back to Home City
+    assert state["recenter_calls"] == 0
 
 
 def test_gather_explicit_target_level_sets_exact_level(monkeypatch) -> None:
@@ -2213,3 +2214,43 @@ def test_train_selected_camp_nudges_when_hexes_clipped_by_bottom_nav() -> None:
     assert bot._train_selected_camp("stable", frame, title, (1044, 287)) == "started"
     driver.swipe.assert_called_once()
     driver.tap.assert_called_once_with(920, 420, jitter=3)
+
+
+def test_city_collect_skips_blind_scan_when_cached_pos_or_bubble_collected() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._ensure_home_city = MagicMock()
+    bot._recenter_home_city = MagicMock()
+    bot._deselect_building = MagicMock(return_value=True)
+    bot._dismiss_popups_safely = MagicMock()
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._sleep = MagicMock()
+    bot._build_city_scan_points = MagicMock(return_value=[(400, 300), (500, 300)])
+    bot._find_city_resource_bubbles = MagicMock(
+        return_value=[{"type": "food", "center": (756, 534), "is_full": False, "score": 0.9}]
+    )
+    bot._city_resource_pos = {"stone": (662, 650)}
+    bot._load_profile_resource_positions = MagicMock(return_value={"stone": (662, 650)})
+    bot._tap_calibrated_building = MagicMock(return_value=(662, 420))
+    bot._identify_city_resource = MagicMock(return_value=(None, None))
+
+    count = bot.task_city_collect()
+
+    assert count == 1
+    bot._tap_calibrated_building.assert_called_once_with(
+        (662, 650), reason="城内采集", wait_after=0.85, jitter=3
+    )
+    assert bot._city_resource_pos.get("stone") == (662, 650)
+    bot._build_city_scan_points.assert_not_called()
+
+
+def test_sync_camera_offset_from_canonical_updates_offset_without_recenter() -> None:
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    bot._canonical_home_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._measure_camera_shift = MagicMock(return_value=(-45.0, 28.0, 36))
+    bot._camera_dirty = True
+
+    assert bot._sync_camera_offset_from_canonical(reason="自动造兵") is True
+    assert bot._cam_dx == -45.0 and bot._cam_dy == 28.0
+    assert bot._camera_dirty is False
