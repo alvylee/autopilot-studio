@@ -304,7 +304,7 @@ class SimpleModePanel(QWidget):
         u_lay.addWidget(self._building_pos_lbl)
 
         self._cb_upgrade_auto_scan = QCheckBox("空队列时自动巡检当前视野内其他建筑（不拖镜头）")
-        self._cb_upgrade_auto_scan.setChecked(True)
+        self._cb_upgrade_auto_scan.setChecked(False)
         self._cb_upgrade_auto_scan.setStyleSheet("color: #0F172A; font-size: 11px; font-weight: 600;")
         self._cb_upgrade_auto_scan.setToolTip(
             "优先升你指定的建筑（如主城+前置链）；如果队列还空着或未指定任何建筑，自动按安全网格逐个点选城内可见建筑尝试升级"

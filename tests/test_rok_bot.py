@@ -1739,13 +1739,12 @@ def test_city_collect_does_not_rescan_after_first_pass() -> None:
     bot._identify_city_resource = MagicMock(return_value=(None, None))
     bot._dismiss_popups_safely = MagicMock()
 
-    bot.task_city_collect()
-    assert bot._build_city_scan_points.call_count == 1
-    assert bot._city_collect_scanned_once is True
+    # No floating resource bubbles -> skip immediately without scanning grid points
+    assert bot.task_city_collect() == 0
+    assert bot._build_city_scan_points.call_count == 0
 
-    # Second run 30 minutes later must NOT blindly sweep 22 grid points again
     bot.task_city_collect()
-    assert bot._build_city_scan_points.call_count == 1
+    assert bot._build_city_scan_points.call_count == 0
 
 
 def test_apply_jitter_bounded_gaussian() -> None:
@@ -2237,9 +2236,8 @@ def test_city_collect_skips_blind_scan_when_cached_pos_or_bubble_collected() -> 
     count = bot.task_city_collect()
 
     assert count == 1
-    bot._tap_calibrated_building.assert_called_once_with(
-        (662, 650), reason="城内采集", wait_after=0.85, jitter=3
-    )
+    # Bubble-only mode: do NOT tap cached buildings or run 22-point blind scan
+    bot._tap_calibrated_building.assert_not_called()
     assert bot._city_resource_pos.get("stone") == (662, 650)
     bot._build_city_scan_points.assert_not_called()
 

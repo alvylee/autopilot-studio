@@ -123,7 +123,7 @@ class RoKConfig:
     upgrade_attempts: int = 2
     upgrade_building_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord picked by user (e.g. City Hall)
     upgrade_building_positions: list[tuple[int, int]] = field(default_factory=list)
-    upgrade_auto_scan: bool = True  # Auto-scan visible Home City grid when queues remain free or no targets pinned
+    upgrade_auto_scan: bool = False  # Default off to avoid blind 22-point city taps; enable explicitly in UI
 
     enable_tech: bool = False
     tech_priority: str = "economy"  # "economy" | "military" | "cycle"
@@ -2916,13 +2916,24 @@ class RoKTaskBot:
 
         # 1) Tap Builder's Hut to open its 2-hex ring (left='i', right=hammer+gear)
         self._tap_calibrated_building(
-            (int(anchor["x"]), int(anchor["y"])), reason="工人状态", wait_after=0.75
+            (int(anchor["x"]), int(anchor["y"])), reason="工人状态", wait_after=1.0
         )
 
         ring_frame = self._capture()
         # Only proceed if we actually have >= 2 pale-blue hexes (NEVER tap left 'i' info button!)
         hexes = sorted(self._find_pale_blue_hexes(ring_frame), key=lambda b: b[0])
         if len(hexes) < 2:
+            # If tapping the floating '建造' bubble opened the management modal directly, parse it
+            if self._is_builder_management_modal_open(ring_frame):
+                items = self._ocr_items(ring_frame, roi_1280=(160, 120, 960, 500), min_conf=0.35)
+                self._check_safety_guards(ring_frame, items)
+                status = self._parse_builder_status_from_ocr(items)
+                self._dismiss_popups_safely(2)
+                self._deselect_building()
+                if status is False:
+                    self._log("INFO", "[建筑升级] 工人小屋显示所有工人均在建造中，跳过本轮建筑升级。")
+                    return False
+                return True
             self._log(
                 "WARN",
                 f"[建筑升级] 点击工人小屋后检测到 {len(hexes)} 个浅蓝六边形（需≥2个以锁定右侧锤子按钮），保守继续升级。",
@@ -4829,22 +4840,37 @@ class RoKTaskBot:
         self._deselect_building()
 
         collected_keys: set[str] = set()
-        # 0) Fast path (zero popups / zero selection rings): directly tap floating resource bubbles
+        # 0) Bubble-only path (zero popups / zero selection rings / zero blind taps)
         frame = self._capture()
         bubbles = self._find_city_resource_bubbles(frame)
-        if bubbles:
-            zh_map = {"food": "粮食", "wood": "木材", "stone": "石头"}
-            for b in bubbles:
-                rtype = b["type"]
-                if rtype in collected_keys:
-                    continue
-                self._check_control()
-                bx, by = b["center"]
-                self.driver.tap(bx, by, jitter=5)
-                self._sleep(0.35)
-                collected_keys.add(rtype)
-                tag = "满载黄底" if b["is_full"] else "白底"
-                self._log("SUCCESS", f"[城内采集] 已直接点击{tag}气泡收取【{zh_map.get(rtype, rtype)}】({bx}, {by})。")
+        if not bubbles:
+            self._last_city_collect_ts = time.monotonic()
+            self._log(
+                "INFO",
+                f"[城内采集] 当前主城未检测到资源气泡，直接跳过本轮城内采集"
+                f"（下次在 {self.config.city_collect_interval_minutes:g} 分钟后）。",
+            )
+            return 0
+
+        zh_map = {"food": "粮食", "wood": "木材", "stone": "石头"}
+        for b in bubbles:
+            rtype = b["type"]
+            if rtype in collected_keys:
+                continue
+            self._check_control()
+            bx, by = b["center"]
+            self.driver.tap(bx, by, jitter=5)
+            self._sleep(0.35)
+            collected_keys.add(rtype)
+            tag = "满载黄底" if b["is_full"] else "白底"
+            self._log("SUCCESS", f"[城内采集] 已直接点击{tag}气泡收取【{zh_map.get(rtype, rtype)}】({bx}, {by})。")
+        self._last_city_collect_ts = time.monotonic()
+        self._log(
+            "INFO",
+            f"[城内采集] 本次通过气泡共采集 {len(collected_keys)} 类资源"
+            f"（下次在 {self.config.city_collect_interval_minutes:g} 分钟后）。",
+        )
+        return len(collected_keys)
 
         known_pos = self._load_profile_resource_positions()
 
