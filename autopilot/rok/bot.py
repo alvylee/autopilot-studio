@@ -3723,16 +3723,39 @@ class RoKTaskBot:
             idle_bubbles = self._find_city_idle_bubbles(idle_frame)
             if "research" in idle_bubbles:
                 rx, ry = idle_bubbles["research"]
-                self._log("INFO", f"[科研升级] 主城检测到【研究】空闲气泡 ({rx}, {ry})，确认研究队列空闲，直接点击进入学院...")
-                self._tap_ref(rx, ry, wait_after=1.0, jitter=3)
-                self._camera_dirty = True
+                self._log(
+                    "INFO",
+                    f"[科研升级] 主城检测到【研究】空闲气泡 ({rx}, {ry})，确认研究队列空闲；改为点击指定学院 ({ax}, {ay}) 以防误点上方警戒塔...",
+                )
             else:
                 self._log("INFO", f"[自动科技 · {branch_name}] 点击指定学院 ({ax}, {ay})...")
-                self._tap_calibrated_building((ax, ay), reason="科研升级", wait_after=1.1, jitter=4)
+            self._tap_calibrated_building((ax, ay), reason="科研升级", wait_after=1.1, jitter=4)
 
             chk_frame = self._capture()
             chk_items = self._ocr_items(chk_frame)
             self._check_safety_guards(chk_frame, chk_items)
+
+            # Guard against mis-tapping neighboring buildings (e.g. 警戒塔 right above-left of 学院)
+            selected_name = self._read_selected_building_name(chk_frame, chk_items)
+            if selected_name and not re.search(r"学院|Academy", selected_name, re.I):
+                self._log(
+                    "WARN",
+                    f"[自动科技] 误点到了【{selected_name}】（目标应为【学院】），正在复位视角并重新点击指定学院 ({ax}, {ay})...",
+                )
+                self._deselect_building()
+                self._recenter_home_city(reason="自动科技误点校正")
+                self._tap_calibrated_building((ax, ay), reason="科研升级", wait_after=1.1, jitter=4)
+                chk_frame = self._capture()
+                chk_items = self._ocr_items(chk_frame)
+                self._check_safety_guards(chk_frame, chk_items)
+                selected_name = self._read_selected_building_name(chk_frame, chk_items)
+                if selected_name and not re.search(r"学院|Academy", selected_name, re.I):
+                    self._log(
+                        "WARN",
+                        f"[自动科技] 重试后仍选中【{selected_name}】（而非【学院】），跳过本轮。请将学院标定点稍微向右下调整避开警戒塔。",
+                    )
+                    self._deselect_building()
+                    return False
 
             # Check if Academy itself is busy/upgrading or if 1st tap only collected a finished research bubble
             bar_items = self._filter_items_in_roi(chk_frame, chk_items, roi_1280=(140, 470, 1000, 250))
@@ -3745,10 +3768,18 @@ class RoKTaskBot:
 
             if not self._open_academy_research_panel(chk_frame, chk_items):
                 self._log("INFO", "[自动科技] 首次点击学院未弹出研究入口（可能先领取了已完成科技），再点一次学院...")
-                self._tap_ref(ax, ay, wait_after=1.1, jitter=3)
+                self._tap_calibrated_building((ax, ay), reason="科研升级", wait_after=1.1, jitter=3)
                 chk_frame = self._capture()
                 chk_items = self._ocr_items(chk_frame)
                 self._check_safety_guards(chk_frame, chk_items)
+                retry_name = self._read_selected_building_name(chk_frame, chk_items)
+                if retry_name and not re.search(r"学院|Academy", retry_name, re.I):
+                    self._log(
+                        "WARN",
+                        f"[自动科技] 重试点击仍选中【{retry_name}】（而非【学院】），跳过本轮以避免误点。",
+                    )
+                    self._deselect_building()
+                    return False
                 if not self._open_academy_research_panel(chk_frame, chk_items):
                     self._log("WARN", "[自动科技] 未能在学院操作栏找到【研究/Research】图标，跳过本轮科技升级。")
                     return False
@@ -5012,9 +5043,16 @@ class RoKTaskBot:
             return
         self._tap_ref(*POS_PROFILE_CLOSE_X, wait_after=0.6)
 
-    def _read_selected_building_name(self, frame: np.ndarray) -> Optional[str]:
+    def _read_selected_building_name(
+        self, frame: np.ndarray, items: Optional[list[MatchResult]] = None
+    ) -> Optional[str]:
         """Read building name from the blue ribbon directly above '等级 X' / 'Lv. X'."""
-        items = self._ocr_items(frame, roi_1280=(80, 100, 1100, 520), min_conf=0.3)
+        ocr_items = (
+            items
+            if items is not None
+            else self._ocr_items(frame, roi_1280=(80, 55, 1100, 565), min_conf=0.3)
+        )
+        items = ocr_items
         levels = [
             it
             for it in items
@@ -5369,15 +5407,25 @@ class RoKTaskBot:
                 _, prof = self._run_task_safely("执政官档案识别", self.task_identify_governor_profile)
                 if prof is not None and not prof.has_buildings():
                     if self.config.require_manual_calibration_on_new_profile and self.callbacks.on_calibration_needed:
-                        self._set_task("等待手动标定建筑位置")
-                        self._log("INFO", f"[首次建档] 执政官 {prof.name} 尚无建筑记录，已弹出标定向导（请勿缩放）。")
-                        saved = bool(self.callbacks.on_calibration_needed(prof))
-                        if saved:
-                            self.profile_store.save_profile(prof)
-                            self._apply_profile_building_hints(prof)
-                            self._log("SUCCESS", f"[首次建档] 已保存 {len(prof.building_anchors)} 类建筑坐标。")
+                        self._set_task("切换至主城准备标定建筑")
+                        self._dismiss_popups_safely(2)
+                        in_home = self._ensure_home_city()
+                        post_state, _ = self.detect_gui_state(self._capture())
+                        if not in_home or post_state == "MAP":
+                            self._log(
+                                "WARN",
+                                f"[首次建档] 未能确认已返回主城（当前状态: {post_state}），已跳过弹出建筑标定向导，避免在野外标定。",
+                            )
                         else:
-                            self._log("WARN", "[首次建档] 用户取消或未完成建筑标定。")
+                            self._set_task("等待手动标定建筑位置")
+                            self._log("INFO", f"[首次建档] 已确认处于主城界面，执政官 {prof.name} 尚无建筑记录，已弹出标定向导（请勿缩放）。")
+                            saved = bool(self.callbacks.on_calibration_needed(prof))
+                            if saved:
+                                self.profile_store.save_profile(prof)
+                                self._apply_profile_building_hints(prof)
+                                self._log("SUCCESS", f"[首次建档] 已保存 {len(prof.building_anchors)} 类建筑坐标。")
+                            else:
+                                self._log("WARN", "[首次建档] 用户取消或未完成建筑标定。")
                     elif self.config.auto_scan_buildings_on_new_profile:
                         self._run_task_safely("首次建档建筑扫描", self.task_scan_city_buildings)
 

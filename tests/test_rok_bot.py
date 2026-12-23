@@ -2252,3 +2252,143 @@ def test_sync_camera_offset_from_canonical_updates_offset_without_recenter() -> 
     assert bot._sync_camera_offset_from_canonical(reason="自动造兵") is True
     assert bot._cam_dx == -45.0 and bot._cam_dy == 28.0
     assert bot._camera_dirty is False
+
+
+def test_manual_calibration_ensures_home_city_before_opening_dialog() -> None:
+    from autopilot.rok.bot import RoKCallbacks
+    from autopilot.rok.profile import GovernorProfile
+
+    driver = MagicMock()
+    driver.is_connected = True
+    cfg = RoKConfig(
+        enable_profile_sync=True,
+        require_manual_calibration_on_new_profile=True,
+        auto_scan_buildings_on_new_profile=False,
+    )
+    order: list[str] = []
+    prof = GovernorProfile(key="id:123456", governor_id="123456", name="TestGov")
+
+    def _on_cal(p: GovernorProfile) -> bool:
+        order.append("calibration")
+        assert p is prof
+        return False
+
+    bot = RoKTaskBot(driver, cfg, callbacks=RoKCallbacks(on_calibration_needed=_on_cal))
+    bot._run_task_safely = MagicMock(return_value=(True, prof))
+    bot._dismiss_popups_safely = MagicMock(side_effect=lambda *_: order.append("dismiss"))
+    bot._ensure_home_city = MagicMock(side_effect=lambda: order.append("ensure_home") or True)
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot.detect_gui_state = MagicMock(return_value=("HOME", None))
+    bot._check_control = MagicMock(side_effect=InterruptedError("stop loop"))
+
+    try:
+        bot.run()
+    except InterruptedError:
+        pass
+
+    assert order == ["dismiss", "ensure_home", "calibration"]
+
+
+def test_manual_calibration_skipped_when_not_in_home_city() -> None:
+    from autopilot.rok.bot import RoKCallbacks
+    from autopilot.rok.profile import GovernorProfile
+
+    driver = MagicMock()
+    driver.is_connected = True
+    cfg = RoKConfig(
+        enable_profile_sync=True,
+        require_manual_calibration_on_new_profile=True,
+        auto_scan_buildings_on_new_profile=False,
+    )
+    prof = GovernorProfile(key="id:123456", governor_id="123456", name="TestGov")
+    on_cal = MagicMock(return_value=True)
+
+    bot = RoKTaskBot(driver, cfg, callbacks=RoKCallbacks(on_calibration_needed=on_cal))
+    bot._run_task_safely = MagicMock(return_value=(True, prof))
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=False)
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot.detect_gui_state = MagicMock(return_value=("MAP", None))
+    bot._check_control = MagicMock(side_effect=InterruptedError("stop loop"))
+
+    try:
+        bot.run()
+    except InterruptedError:
+        pass
+
+    bot._dismiss_popups_safely.assert_called_once_with(2)
+    bot._ensure_home_city.assert_called_once()
+    on_cal.assert_not_called()
+
+
+def test_manual_calibration_skipped_when_post_state_still_map() -> None:
+    from autopilot.rok.bot import RoKCallbacks
+    from autopilot.rok.profile import GovernorProfile
+
+    driver = MagicMock()
+    driver.is_connected = True
+    cfg = RoKConfig(
+        enable_profile_sync=True,
+        require_manual_calibration_on_new_profile=True,
+        auto_scan_buildings_on_new_profile=False,
+    )
+    prof = GovernorProfile(key="id:123456", governor_id="123456", name="TestGov")
+    on_cal = MagicMock(return_value=True)
+
+    bot = RoKTaskBot(driver, cfg, callbacks=RoKCallbacks(on_calibration_needed=on_cal))
+    bot._run_task_safely = MagicMock(return_value=(True, prof))
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=True)
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot.detect_gui_state = MagicMock(return_value=("MAP", None))
+    bot._check_control = MagicMock(side_effect=InterruptedError("stop loop"))
+
+    try:
+        bot.run()
+    except InterruptedError:
+        pass
+
+    on_cal.assert_not_called()
+
+
+def test_research_taps_calibrated_academy_instead_of_floating_bubble() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._get_effective_academy_pos = MagicMock(return_value=(520, 440))
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=True)
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._find_city_idle_bubbles = MagicMock(return_value={"research": (490, 360)})
+    bot._tap_calibrated_building = MagicMock()
+    bot._tap_ref = MagicMock()
+    bot._ocr_items = MagicMock(return_value=[])
+    bot._check_safety_guards = MagicMock()
+    bot._read_selected_building_name = MagicMock(return_value="学院")
+    bot._open_academy_research_panel = MagicMock(return_value=False)
+
+    assert bot.task_upgrade_tech() is False
+    bot._tap_ref.assert_not_called()
+    assert bot._tap_calibrated_building.call_count >= 1
+    assert bot._tap_calibrated_building.call_args_list[0].args[0] == (520, 440)
+
+
+def test_research_aborts_when_watchtower_selected_twice() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._get_effective_academy_pos = MagicMock(return_value=(520, 440))
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=True)
+    bot._deselect_building = MagicMock(return_value=True)
+    bot._recenter_home_city = MagicMock()
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._find_city_idle_bubbles = MagicMock(return_value={})
+    bot._tap_calibrated_building = MagicMock()
+    bot._ocr_items = MagicMock(return_value=[])
+    bot._check_safety_guards = MagicMock()
+    bot._read_selected_building_name = MagicMock(return_value="警戒塔")
+    bot._open_academy_research_panel = MagicMock(return_value=True)
+
+    assert bot.task_upgrade_tech() is False
+    bot._recenter_home_city.assert_called_once()
+    assert bot._deselect_building.call_count == 2
+    bot._open_academy_research_panel.assert_not_called()
