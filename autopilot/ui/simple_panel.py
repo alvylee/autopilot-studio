@@ -331,6 +331,7 @@ class SimpleModePanel(QWidget):
         self._tech_priority_cb.addItem("优先经济科技", "economy")
         self._tech_priority_cb.addItem("优先军事科技", "military")
         self._tech_priority_cb.addItem("经济/军事轮流", "cycle")
+        self._tech_priority_cb.setCurrentIndex(2)
         self._tech_priority_cb.currentIndexChanged.connect(lambda _i: self._save_user_config())
         self._btn_pick_academy = QPushButton("指定学院（点画面）")
         self._btn_pick_academy.setToolTip("在主城默认视角下点一下你的学院，软件会记住坐标并自动勾选科技研究")
@@ -536,7 +537,7 @@ class SimpleModePanel(QWidget):
             enable_tech=self._cb_tech.isChecked(),
             enable_train=self._cb_train.isChecked(),
             train_camps=tuple(k for k, cb in self._train_camp_cbs.items() if cb.isChecked()),
-            tech_priority=str(self._tech_priority_cb.currentData() or "economy"),
+            tech_priority=str(self._tech_priority_cb.currentData() or "cycle"),
             tech_academy_pos=self._tech_academy_pos,
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
@@ -755,7 +756,7 @@ class SimpleModePanel(QWidget):
                 "tech_academy_pos": list(self._tech_academy_pos)
                 if self._tech_academy_pos is not None
                 else None,
-                "tech_priority": str(self._tech_priority_cb.currentData() or "economy"),
+                "tech_priority": str(self._tech_priority_cb.currentData() or "cycle"),
                 "enable_train": bool(self._cb_train.isChecked()),
                 "train_camps": [k for k, cb in self._train_camp_cbs.items() if cb.isChecked()],
                 "gather_mode": str(self._gather_mode_cb.currentData() or "by_type"),

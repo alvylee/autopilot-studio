@@ -127,7 +127,7 @@ class RoKConfig:
     upgrade_auto_scan: bool = True
 
     enable_tech: bool = True
-    tech_priority: str = "economy"  # "economy" | "military" | "cycle"
+    tech_priority: str = "cycle"  # "economy" | "military" | "cycle"
     tech_academy_pos: Optional[tuple[int, int]] = None  # 1280x720 ref coord of Academy
 
     enable_train: bool = True

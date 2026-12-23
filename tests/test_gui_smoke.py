@@ -90,7 +90,7 @@ def test_gui_launch_simple_and_pro_modes(tmp_path: Path) -> None:
     cfg_tech = win._simple_panel.build_rok_config()
     assert cfg_tech.tech_academy_pos == (480, 280)
     assert cfg_tech.enable_tech is True
-    assert cfg_tech.tech_priority == "economy"
+    assert cfg_tech.tech_priority == "cycle"
     win._simple_panel.set_tech_academy_pos(None, persist=True)
     assert win._simple_panel.build_rok_config().tech_academy_pos is None
 
