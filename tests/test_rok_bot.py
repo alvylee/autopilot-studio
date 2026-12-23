@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from typing import Callable, Optional
+from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
@@ -2068,3 +2069,147 @@ def test_builder_hut_taps_rightmost_hammer_hex_not_left_info() -> None:
 
     assert bot._check_builder_hut_has_idle() is True
     assert driver.tap.call_args.args[:2] == (760, 360)
+
+
+def test_check_safety_guards_dismisses_rating_popup_with_later() -> None:
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._sleep = MagicMock()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    items = [
+        MatchResult(found=True, rect=Rect(410, 345, 460, 45), confidence=0.97, text="执政官，快来把您在游戏中的精彩历程分享给大家吧！"),
+        MatchResult(found=True, rect=Rect(432, 457, 190, 62), confidence=0.98, text="好评"),
+        MatchResult(found=True, rect=Rect(660, 454, 192, 64), confidence=0.98, text="吐槽"),
+        MatchResult(found=True, rect=Rect(581, 554, 116, 43), confidence=0.97, text="稍后再说"),
+    ]
+    assert bot._check_safety_guards(frame, items) is True
+    tx, ty = driver.tap.call_args.args[:2]
+    assert abs(tx - 639) <= 10 and abs(ty - 575) <= 10
+
+
+def test_find_city_idle_bubbles_matches_build_and_research_only() -> None:
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame[95:125, 401:462] = (145, 190, 175)    # 研究
+    frame[284:320, 630:690] = (145, 190, 175)   # 建造
+    frame[400:432, 170:231] = (145, 190, 175)   # 招募 (must be ignored)
+    bot._ocr_items = MagicMock(
+        return_value=[
+            MatchResult(found=True, rect=Rect(408, 99, 46, 18), confidence=0.96, text="研究"),
+            MatchResult(found=True, rect=Rect(638, 290, 44, 20), confidence=0.97, text="建造"),
+            MatchResult(found=True, rect=Rect(178, 404, 44, 20), confidence=0.96, text="招募"),
+        ]
+    )
+    found = bot._find_city_idle_bubbles(frame)
+    assert "build" in found and "research" in found and "recruit" not in found
+
+
+def test_recenter_home_city_clears_camera_dirty_and_offset() -> None:
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._camera_dirty = True
+    bot._cam_dx, bot._cam_dy = 120.0, -85.0
+    bot._dismiss_popups_safely = MagicMock()
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot.detect_gui_state = MagicMock(
+        return_value=("HOME", MatchResult(found=True, rect=Rect(20, 620, 60, 60), confidence=0.95))
+    )
+    bot._sleep = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=True)
+
+    bot._recenter_home_city(reason="自动造兵")
+    assert bot._camera_dirty is False
+    assert bot._cam_dx == 0.0 and bot._cam_dy == 0.0
+
+
+def test_tap_calibrated_building_recenters_after_prior_tap() -> None:
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._tap_ref = MagicMock(side_effect=lambda x, y, **kw: (x, y))
+    bot._recenter_home_city = MagicMock(side_effect=lambda **kw: setattr(bot, "_camera_dirty", False))
+    bot._bring_point_to_safe_center = MagicMock(side_effect=lambda pos, **kw: pos)
+
+    bot._camera_dirty = False
+    bot._tap_calibrated_building((516, 445), reason="自动造兵")
+    assert bot._recenter_home_city.call_count == 0
+    assert bot._camera_dirty is True
+
+    bot._tap_calibrated_building((881, 178), reason="自动造兵")
+    assert bot._recenter_home_city.call_count == 1
+    assert bot._camera_dirty is True
+
+
+def test_measure_camera_shift_recovers_exact_translation() -> None:
+    import cv2
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    rng = np.random.default_rng(42)
+    base = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for _ in range(180):
+        x = int(rng.integers(150, 1100))
+        y = int(rng.integers(130, 560))
+        w = int(rng.integers(18, 42))
+        h = int(rng.integers(18, 42))
+        base[y : y + h, x : x + w] = tuple(int(c) for c in rng.integers(60, 240, size=3))
+
+    shifted = cv2.warpAffine(base, np.float32([[1, 0, 60], [0, 1, -45]]), (1280, 720))
+    res = bot._measure_camera_shift(base, shifted)
+    assert res is not None
+    real_dx, real_dy, inliers = res
+    assert inliers >= 15
+    assert abs(real_dx - 60.0) <= 3.0 and abs(real_dy - (-45.0)) <= 3.0
+
+
+def test_bring_point_to_safe_center_tracks_measured_shift_and_stops_at_wall() -> None:
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._wait_camera_settled = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    # Step 1 moves (1044, 287) -> (994, 307) (still outside x1=920); step 2 hits map wall (-3, 2) and stops.
+    bot._measure_camera_shift = MagicMock(side_effect=[(-50.0, 20.0, 42), (-3.0, 2.0, 38)])
+
+    new_pt = bot._bring_point_to_safe_center((1044, 287), max_steps=2, reason="自动造兵")
+    assert new_pt is not None
+    assert abs(new_pt[0] - 991) <= 2 and abs(new_pt[1] - 309) <= 2
+    assert bot._camera_dirty is True
+
+
+def test_nudge_camera_for_title_moves_bottom_right_stable_toward_center() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._wait_camera_settled = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._measure_camera_shift = MagicMock(return_value=None)  # fallback to requested swipe
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    title = MatchResult(found=True, rect=Rect(918, 356, 282, 52), confidence=0.95, text="马厩")
+
+    assert bot._is_ribbon_near_edge(title) is True
+    dx, dy = bot._nudge_camera_for_title(frame, title)
+    assert dx < -150 and dy < -150
+    assert bot._camera_dirty is True
+    driver.swipe.assert_called_once()
+
+
+def test_train_selected_camp_nudges_when_hexes_clipped_by_bottom_nav() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._sleep = MagicMock()
+    bot._emit_frame = MagicMock()
+    bot._run_training_screen = MagicMock(return_value=True)
+    bot._dismiss_popups_safely = MagicMock()
+    bot._wait_camera_settled = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._measure_camera_shift = MagicMock(return_value=None)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    title = MatchResult(found=True, rect=Rect(918, 356, 282, 52), confidence=0.95, text="马厩")
+    bot._locate_train_button = MagicMock(
+        side_effect=[
+            {"hex": None, "busy": False, "upgrading": False, "blocked": 0.0},
+            {"hex": (920, 420, 102, 108), "busy": False, "upgrading": False, "blocked": 0.0},
+        ]
+    )
+
+    assert bot._train_selected_camp("stable", frame, title, (1044, 287)) == "started"
+    driver.swipe.assert_called_once()
+    driver.tap.assert_called_once_with(920, 420, jitter=3)

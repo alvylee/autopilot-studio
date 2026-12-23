@@ -51,6 +51,7 @@ POS_ALLIANCE_HELP_ALL = (650, 650)
 
 # Modal X close fallback (center of reference WINDOW_IMG_PATH (1065, 56, 1128, 112))
 POS_MODAL_CLOSE_X = (1096, 84)
+POS_RATING_LATER_BTN = (639, 575)
 POS_RECONNECT_CONFIRM = (637, 482)      # Real 1280x720 center of cyan "确定" button in disconnect modal
 ROI_RECONNECT_BTN = (420, 400, 440, 150)
 # Governor profile modal (measured from real 1280x720 game viewport)
@@ -96,7 +97,7 @@ ROI_NODE_ACTION = (140, 180, 1080, 500)
 ROI_MARCH_QUEUE_BAR = (1100, 80, 180, 340)
 ROI_NEW_TROOPS = (700, 70, 560, 380)
 ROI_MARCH_BTN = (680, 460, 580, 250)
-ROI_MODAL_CENTER = (200, 70, 880, 540)
+ROI_MODAL_CENTER = (200, 70, 880, 570)
 
 import sys as _sys
 
@@ -188,6 +189,26 @@ class _BotAborted(Exception):
 class RoKTaskBot:
     """Hybrid template + OCR, resolution-adaptive Rise of Kingdoms task orchestrator."""
 
+    # Central clear box (1280x720 ref) where a building's ribbon AND 3-hex ring stay free of all HUD overlays
+    _SAFE_TAP_RECT_1280: tuple[int, int, int, int] = (360, 220, 920, 470)  # (x0, y0, x1, y1)
+    _SAFE_CENTER_TARGET_1280: tuple[int, int] = (640, 340)
+
+    # HUD regions masked out (set to 0) when measuring real map translation via ORB
+    _CAM_MASK_EXCLUDE_1280: tuple[tuple[int, int, int, int], ...] = (
+        (0, 0, 1280, 110),      # top HUD (power, resources, event countdowns)
+        (0, 110, 130, 175),     # left quest scroll
+        (0, 490, 120, 230),     # bottom-left hammer & map toggle
+        (0, 560, 360, 160),     # simple mode + translucent chat bar
+        (610, 610, 670, 110),   # bottom nav bar
+        (1170, 105, 110, 360),  # right march queue panel
+    )
+
+    # Floating idle pill bubbles in Home City
+    _IDLE_BUBBLE_PATTERNS: dict[str, str] = {
+        "build": r"^(?:建造|Build)$",
+        "research": r"^(?:研究|Research)$",
+    }
+
     def __init__(
         self,
         driver: DeviceDriver,
@@ -224,6 +245,10 @@ class RoKTaskBot:
         self._current_cam_offset: tuple[float, float] = (0.0, 0.0)
         self._current_zoom_steps: int = 0
         self._center_ref_gray: Optional[np.ndarray] = None
+        # Camera tracking state relative to canonical default Home City view (1280x720 ref px)
+        self._camera_dirty: bool = False
+        self._cam_dx: float = 0.0
+        self._cam_dy: float = 0.0
 
     # --- Lifecycle controls ---
 
@@ -653,6 +678,22 @@ class RoKTaskBot:
                 tx, ty = self._tap_ref(*POS_RECONNECT_CONFIRM, wait_after=0.0)
                 self._log("WARN", f"检测到断线重连弹窗，已按兜底坐标点击【确定】({tx}, {ty})。")
             self._sleep(2.5)
+            return True
+
+        # 4. 5-star rating / review prompt ("执政官，快来把您在游戏中的精彩历程分享给大家吧！" -> tap "稍后再说")
+        later_btn = self._find_regex_in_items(ocr_list, r"稍后再说|稍後再說|以后再说|Later|Not\s*Now")
+        rating_hint = self._find_regex_in_items(
+            ocr_list, r"精彩历程|分享给大家|好评|吐槽|Rate\s*Us|Review"
+        )
+        if later_btn is not None and later_btn.center is not None and rating_hint is not None:
+            lx, ly = later_btn.center
+            self._log("INFO", f"[弹窗处理] 检测到五星好评引导弹窗，点击【稍后再说】({lx}, {ly})。")
+            self.driver.tap(lx, ly, jitter=3)
+            self._sleep(1.0)
+            return True
+        if rating_hint is not None and self._find_regex_in_items(ocr_list, r"精彩历程|分享给大家") is not None:
+            self._log("INFO", f"[弹窗处理] 检测到五星好评引导弹窗，使用兜底坐标点击【稍后再说】{POS_RATING_LATER_BTN}。")
+            self._tap_ref(*POS_RATING_LATER_BTN, wait_after=1.0, jitter=3)
             return True
 
         return False
@@ -2501,20 +2542,213 @@ class RoKTaskBot:
         go_candidates.sort(key=lambda it: it.center[1] if it.center else 9999)
         return go_candidates[0]
 
-    def _recenter_home_city(self) -> None:
-        """Toggle out to World Map and back into Home City to reset camera pan after a prerequisite GO jump."""
+    def _recenter_home_city(self, reason: str = "") -> None:
+        """Toggle out to World Map and back into Home City to reset camera pan to canonical center."""
         self._dismiss_popups_safely(2)
         frame = self._capture()
         state, hit = self.detect_gui_state(frame)
         if state != "HOME":
-            return
-        self._log("INFO", "[建筑升级] 切换野外再返回主城，以恢复默认居中视角...")
+            self._ensure_home_city()
+            frame = self._capture()
+            state, hit = self.detect_gui_state(frame)
+            if state != "HOME":
+                return
+        tag = f"[{reason}] " if reason else "[视角复位] "
+        self._log("INFO", f"{tag}切换野外再返回主城，以恢复默认居中视角（避免点击后镜头偏移）...")
         if hit is not None and hit.center is not None:
             self.driver.tap(hit.center[0], hit.center[1], jitter=4)
             self._sleep(1.8)
         else:
             self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=1.8)
-        self._ensure_home_city()
+        if self._ensure_home_city():
+            self._camera_dirty = False
+            self._cam_dx = 0.0
+            self._cam_dy = 0.0
+
+    def _ensure_canonical_view(self, reason: str = "", force: bool = False) -> None:
+        """Reset camera to canonical Home City center if a prior building tap may have auto-panned it."""
+        if force or getattr(self, "_camera_dirty", False):
+            self._recenter_home_city(reason=reason)
+
+    def _build_camera_mask(
+        self,
+        shape_hw: tuple[int, int],
+        extra_exclude_rect: Optional[tuple[int, int, int, int]] = None,
+    ) -> np.ndarray:
+        """Binary mask (255 = static city map, 0 = HUD / dynamic overlay) for ORB tracking."""
+        h, w = shape_hw
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        mask = np.full((h, w), 255, dtype=np.uint8)
+        for x, y, rw, rh in self._CAM_MASK_EXCLUDE_1280:
+            x0, y0 = max(0, int(x * sx)), max(0, int(y * sy))
+            x1, y1 = min(w, int((x + rw) * sx)), min(h, int((y + rh) * sy))
+            mask[y0:y1, x0:x1] = 0
+        if extra_exclude_rect is not None:
+            ex, ey, ew, eh = extra_exclude_rect
+            x0, y0 = max(0, int(ex * sx)), max(0, int(ey * sy))
+            x1, y1 = min(w, int((ex + ew) * sx)), min(h, int((ey + eh) * sy))
+            mask[y0:y1, x0:x1] = 0
+        return mask
+
+    def _wait_camera_settled(
+        self,
+        max_wait: float = 1.2,
+        poll_interval: float = 0.16,
+        diff_threshold: float = 2.8,
+    ) -> np.ndarray:
+        """Poll frames until the city map stops coasting after a drag/auto-pan animation."""
+        import cv2
+        import time
+
+        prev = self._capture()
+        mask = self._build_camera_mask(prev.shape[:2])
+        prev_g = cv2.cvtColor(prev, cv2.COLOR_BGR2GRAY)
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            self._sleep(poll_interval)
+            cur = self._capture()
+            cur_g = cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY)
+            diff = cv2.absdiff(prev_g, cur_g)
+            mean_diff = float(diff[mask > 0].mean()) if np.any(mask > 0) else float(diff.mean())
+            if mean_diff < diff_threshold:
+                return cur
+            prev, prev_g = cur, cur_g
+        return prev
+
+    def _measure_camera_shift(
+        self,
+        before: np.ndarray,
+        after: np.ndarray,
+        extra_exclude_rect: Optional[tuple[int, int, int, int]] = None,
+        min_inliers: int = 15,
+    ) -> Optional[tuple[float, float, int]]:
+        """Estimate true screen translation (real_dx, real_dy, inliers) in 1280x720 ref px using masked ORB.
+
+        Returns None when confidence is too low. Positive real_dx = map moved RIGHT; positive real_dy = DOWN.
+        """
+        import cv2
+
+        if before is None or after is None or before.shape != after.shape:
+            return None
+        h, w = before.shape[:2]
+        mask = self._build_camera_mask((h, w), extra_exclude_rect=extra_exclude_rect)
+        g1 = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
+
+        orb = cv2.ORB_create(nfeatures=1200, fastThreshold=12)
+        kp1, des1 = orb.detectAndCompute(g1, mask)
+        kp2, des2 = orb.detectAndCompute(g2, mask)
+        if des1 is None or des2 is None or len(kp1) < min_inliers or len(kp2) < min_inliers:
+            return None
+
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        pairs = bf.knnMatch(des1, des2, k=2)
+        good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
+        if len(good) < min_inliers:
+            return None
+
+        dxs = np.array([kp2[m.trainIdx].pt[0] - kp1[m.queryIdx].pt[0] for m in good], dtype=np.float32)
+        dys = np.array([kp2[m.trainIdx].pt[1] - kp1[m.queryIdx].pt[1] for m in good], dtype=np.float32)
+        med_dx = float(np.median(dxs))
+        med_dy = float(np.median(dys))
+
+        dist = np.hypot(dxs - med_dx, dys - med_dy)
+        inlier_mask = dist <= 8.0 * (w / float(REF_W))
+        inliers = int(inlier_mask.sum())
+        if inliers < min_inliers:
+            return None
+
+        real_dx = float(np.median(dxs[inlier_mask])) * (REF_W / float(w))
+        real_dy = float(np.median(dys[inlier_mask])) * (REF_H / float(h))
+        return real_dx, real_dy, inliers
+
+    def _bring_point_to_safe_center(
+        self,
+        pos_1280: tuple[float, float],
+        max_steps: int = 2,
+        reason: str = "",
+        extra_exclude_rect: Optional[tuple[int, int, int, int]] = None,
+    ) -> Optional[tuple[int, int]]:
+        """Actively pan Home City so `pos_1280` lands inside _SAFE_TAP_RECT_1280, returning its measured new position."""
+        tx, ty = float(pos_1280[0]), float(pos_1280[1])
+        x0, y0, x1, y1 = self._SAFE_TAP_RECT_1280
+        target_x, target_y = self._SAFE_CENTER_TARGET_1280
+        tag = f"[{reason}] " if reason else "[主动居中] "
+
+        for step in range(max_steps):
+            if x0 <= tx <= x1 and y0 <= ty <= y1:
+                return int(round(tx)), int(round(ty))
+
+            want_dx = target_x - tx
+            want_dy = target_y - ty
+            swipe_dx = max(-320.0, min(320.0, want_dx))
+            swipe_dy = max(-260.0, min(260.0, want_dy))
+            if abs(swipe_dx) < 35 and abs(swipe_dy) < 35:
+                break
+
+            before = self._capture()
+            h, w = before.shape[:2]
+            sx, sy = 640.0, 380.0
+            ex = max(180.0, min(1100.0, sx + swipe_dx))
+            ey = max(140.0, min(560.0, sy + swipe_dy))
+
+            self._log(
+                "INFO",
+                f"{tag}目标 ({int(tx)}, {int(ty)}) 靠近边缘，主动拖动镜头第 {step + 1}/{max_steps} 步 "
+                f"({int(ex - sx):+d}, {int(ey - sy):+d})...",
+            )
+            self.driver.swipe(
+                int(sx * w / REF_W),
+                int(sy * h / REF_H),
+                int(ex * w / REF_W),
+                int(ey * h / REF_H),
+                450,
+            )
+            self._camera_dirty = True
+            after = self._wait_camera_settled(max_wait=1.2)
+            res = self._measure_camera_shift(before, after, extra_exclude_rect=extra_exclude_rect)
+            if res is None:
+                self._log("WARN", f"{tag}ORB 特征匹配置信度不足，放弃推算并准备复位视角。")
+                return None
+
+            real_dx, real_dy, inliers = res
+            tx += real_dx
+            ty += real_dy
+            self._cam_dx += real_dx
+            self._cam_dy += real_dy
+            self._log(
+                "INFO",
+                f"{tag}实测画面位移 ({real_dx:+.1f}, {real_dy:+.1f}) [inliers={inliers}] -> "
+                f"新目标坐标 ({int(round(tx))}, {int(round(ty))})",
+            )
+
+            if abs(real_dx) < 12.0 and abs(real_dy) < 12.0:
+                self._log("INFO", f"{tag}已接近主城边界（实测几乎无位移），停止继续拖动。")
+                break
+
+        return int(round(max(20.0, min(REF_W - 20.0, tx)))), int(round(max(20.0, min(REF_H - 20.0, ty))))
+
+    def _tap_calibrated_building(
+        self,
+        pos: tuple[int, int],
+        reason: str = "",
+        wait_after: float = 1.0,
+        jitter: int = 3,
+        center_first: bool = True,
+    ) -> tuple[int, int]:
+        """Tap a calibrated building coordinate, actively dragging edge targets into the safe center first."""
+        self._ensure_canonical_view(reason=reason)
+        tap_x, tap_y = pos
+        if center_first:
+            moved = self._bring_point_to_safe_center(pos, max_steps=2, reason=reason)
+            if moved is None:
+                self._recenter_home_city(reason=reason)
+                tap_x, tap_y = pos
+            else:
+                tap_x, tap_y = moved
+        pt = self._tap_ref(tap_x, tap_y, wait_after=wait_after, jitter=jitter)
+        self._camera_dirty = True
+        return pt
 
     def _find_prereq_go_button(self, frame: np.ndarray, items: list[MatchResult]) -> Optional[MatchResult]:
         """Locate the prerequisite '前往 / GO' button inside the Building Upgrade modal.
@@ -2651,10 +2885,9 @@ class RoKTaskBot:
         self._deselect_building()
 
         # 1) Tap Builder's Hut to open its 2-hex ring (left='i', right=hammer+gear)
-        if hasattr(self, "_tap_building_anchor"):
-            self._tap_building_anchor(anchor, wait_after=0.75)
-        else:
-            self._tap_ref(int(anchor["x"]), int(anchor["y"]), wait_after=0.75)
+        self._tap_calibrated_building(
+            (int(anchor["x"]), int(anchor["y"])), reason="工人状态", wait_after=0.75
+        )
 
         ring_frame = self._capture()
         # Only proceed if we actually have >= 2 pale-blue hexes (NEVER tap left 'i' info button!)
@@ -2704,7 +2937,12 @@ class RoKTaskBot:
         self._log("INFO", ">>> 开始任务：自动建筑升级（主城 + 其他建筑并行升级 + 绿色六边形按钮 + 深层前置跳转）")
 
         if self.config.check_builder_hut_before_upgrade:
-            if not self._check_builder_hut_has_idle():
+            idle_frame = self._capture()
+            idle_bubbles = self._find_city_idle_bubbles(idle_frame)
+            if "build" in idle_bubbles:
+                ibx, iby = idle_bubbles["build"]
+                self._log("INFO", f"[建筑升级] 主城检测到【建造】空闲气泡 ({ibx}, {iby})，确认有空闲建筑队列，直接进入升级流程。")
+            elif not self._check_builder_hut_has_idle():
                 self.last_upgraded_count = 0
                 return False
 
@@ -2985,7 +3223,7 @@ class RoKTaskBot:
             try:
                 self._ring_anchor = (bx, by)
                 self._log("INFO", f"[建筑升级 目标#{idx + 1}/{len(targets)}] 点击指定建筑 ({bx}, {by})...")
-                self._tap_ref(bx, by, wait_after=1.1, jitter=4)
+                self._tap_calibrated_building((bx, by), reason="建筑升级", wait_after=1.1, jitter=4)
 
                 # If a floating bubble absorbed the 1st tap, tap once more to select the building
                 chk_frame = self._capture()
@@ -3440,8 +3678,16 @@ class RoKTaskBot:
             self._ensure_home_city()
             self._ring_anchor = (ax, ay)
 
-            self._log("INFO", f"[自动科技 · {branch_name}] 点击指定学院 ({ax}, {ay})...")
-            self._tap_ref(ax, ay, wait_after=1.1, jitter=4)
+            idle_frame = self._capture()
+            idle_bubbles = self._find_city_idle_bubbles(idle_frame)
+            if "research" in idle_bubbles:
+                rx, ry = idle_bubbles["research"]
+                self._log("INFO", f"[科研升级] 主城检测到【研究】空闲气泡 ({rx}, {ry})，确认研究队列空闲，直接点击进入学院...")
+                self._tap_ref(rx, ry, wait_after=1.0, jitter=3)
+                self._camera_dirty = True
+            else:
+                self._log("INFO", f"[自动科技 · {branch_name}] 点击指定学院 ({ax}, {ay})...")
+                self._tap_calibrated_building((ax, ay), reason="科研升级", wait_after=1.1, jitter=4)
 
             chk_frame = self._capture()
             chk_items = self._ocr_items(chk_frame)
@@ -3890,6 +4136,69 @@ class RoKTaskBot:
         self._sleep(1.0)
         return dx, dy
 
+    def _is_ribbon_near_edge(self, title: MatchResult) -> bool:
+        """True if the selected building's ribbon sits close enough to a screen edge that its hex ring may be clipped."""
+        if title is None or title.center is None:
+            return False
+        tx, ty = title.center
+        return ty > 305 or ty < 165 or tx < 250 or tx > 970
+
+    def _nudge_camera_for_title(
+        self, frame: np.ndarray, title: MatchResult
+    ) -> tuple[int, int]:
+        """Drag the city view so an edge-selected building moves into the safe central band.
+
+        Returns measured (real_dx, real_dy) via ORB when available, otherwise falls back to requested swipe (dx, dy).
+        """
+        h, w = frame.shape[:2]
+        tx, ty = title.center
+        rx, ry = tx * REF_W / float(w), ty * REF_H / float(h)
+        dx = dy = 0
+        if ry > 305:
+            dy = -max(180, min(280, int(ry - 210)))  # drag UP away from bottom nav
+        elif ry < 165:
+            dy = max(160, min(240, int(210 - ry)))   # drag DOWN away from top HUD
+        if rx > 970:
+            dx = -max(180, min(320, int(rx - 760)))  # drag LEFT away from right edge
+        elif rx < 250:
+            dx = max(180, min(280, int(460 - rx)))   # drag RIGHT away from left HUD
+        if dx == 0 and dy == 0:
+            dy = -200
+
+        sx, sy = 640, 400
+        self.driver.swipe(
+            int(sx * w / REF_W),
+            int(sy * h / REF_H),
+            int((sx + dx) * w / REF_W),
+            int((sy + dy) * h / REF_H),
+            450,
+        )
+        self._camera_dirty = True
+        after = self._wait_camera_settled(max_wait=1.2)
+        measured = self._measure_camera_shift(frame, after)
+        if measured is not None:
+            real_dx, real_dy, _inliers = measured
+            self._cam_dx += real_dx
+            self._cam_dy += real_dy
+            return int(round(real_dx)), int(round(real_dy))
+        return dx, dy
+
+    def _has_partial_bottom_hex(self, frame: np.ndarray) -> bool:
+        """True if the top cap of a pale-blue selection hex peeks out just above the bottom nav bar (y=560..635)."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(hsv, (80, 25, 170), (110, 150, 255))
+        y0, y1 = int(560 * sy), int(635 * sy)
+        cs, _ = cv2.findContours(m[y0:y1, :], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cs:
+            _x, _y, cw, ch = cv2.boundingRect(c)
+            if 80 * sx <= cw <= 125 * sx and 28 * sy <= ch <= 76 * sy and cv2.contourArea(c) >= 900 * sx * sy:
+                return True
+        return False
+
     def _run_training_screen(self, name: str) -> bool:
         """Inside the training page: tap the Train button (never instant/gem options)."""
         frame = self._capture()
@@ -3932,29 +4241,67 @@ class RoKTaskBot:
         if loc.get("upgrading"):
             self._log("INFO", f"[自动造兵 · {name}] 检测到「升级中」状态（仅信息 i + 金色加速 >>），跳过。")
             return "busy"
+
         hexb = loc["hex"]
+        need_recenter_drag = (
+            (hexb is None and title is not None)
+            or (hexb is not None and loc["blocked"] > 0.4)
+            or (title is not None and self._is_ribbon_near_edge(title) and hexb is None)
+        )
+
+        if need_recenter_drag:
+            if hexb is not None:
+                self._log(
+                    "INFO",
+                    f"[自动造兵 · {name}] 造兵按钮被底栏/HUD遮挡({loc['blocked']:.0%})，先拖动视角拉回中央...",
+                )
+                dx, dy = self._nudge_camera_for_hex(frame, hexb)
+            else:
+                self._log(
+                    "INFO",
+                    f"[自动造兵 · {name}] 建筑位于画面边缘（操作六边形可能被底栏/HUD截断），先拖动视角拉回中央...",
+                )
+                dx, dy = self._nudge_camera_for_title(frame, title)
+
+            self._camera_dirty = True
+            self._camera_panned_train = True
+
+            # Check if dragging kept the ring open and now shows full hexes
+            frame = self._capture()
+            loc = self._locate_train_button(frame, None)
+            if loc.get("upgrading"):
+                self._log("INFO", f"[自动造兵 · {name}] 拖动后检测到「升级中」状态，跳过。")
+                return "busy"
+            hexb = loc["hex"]
+
+            # If dragging dismissed the ring, re-tap using the measured (or fallback) shifted coordinate
+            if hexb is None:
+                bx, by = tap_pos
+                nx = max(80, min(REF_W - 80, bx + dx))
+                ny = max(120, min(REF_H - 120, by + dy))
+                self._tap_ref(nx, ny, wait_after=1.0, jitter=3)
+                frame = self._capture()
+                k2, title2 = self._identify_camp(frame)
+                if k2 != key and not self._has_blue_ribbon(frame):
+                    self._log("WARN", f"[自动造兵 · {name}] 拖动视角后未能重新选中该建筑，跳过。")
+                    return "fail"
+                loc = self._locate_train_button(frame, title2 if k2 == key else None)
+                if loc.get("upgrading"):
+                    self._log("INFO", f"[自动造兵 · {name}] 拖动重选后检测到「升级中」状态，跳过。")
+                    return "busy"
+                hexb = loc["hex"]
+
+            if hexb is None or loc["blocked"] > 0.4:
+                self._log("WARN", f"[自动造兵 · {name}] 视角调整后造兵按钮仍不可安全点击，跳过。")
+                return "fail"
+
         if hexb is None:
             self._log("WARN", f"[自动造兵 · {name}] 未识别到右侧蓝色造兵六边形按钮。")
             return "fail"
         if loc["busy"]:
             self._log("INFO", f"[自动造兵 · {name}] 操作栏有金色加速键，说明正在造兵/升级中，跳过。")
             return "busy"
-        if loc["blocked"] > 0.4:
-            self._log("INFO", f"[自动造兵 · {name}] 造兵按钮被简化模式/聊天栏/底栏遮挡({loc['blocked']:.0%})，先拖动视角避开...")
-            dx, dy = self._nudge_camera_for_hex(frame, hexb)
-            self._camera_panned_train = True
-            bx, by = tap_pos
-            self._tap_ref(max(0, min(REF_W - 1, bx + dx)), max(0, min(REF_H - 1, by + dy)), wait_after=1.1, jitter=3)
-            frame = self._capture()
-            k2, title2 = self._identify_camp(frame)
-            if k2 != key or title2 is None:
-                self._log("WARN", f"[自动造兵 · {name}] 拖动视角后未能重新选中该建筑，跳过。")
-                return "fail"
-            loc = self._locate_train_button(frame, title2)
-            hexb = loc["hex"]
-            if hexb is None or loc["busy"] or loc["blocked"] > 0.4:
-                self._log("WARN", f"[自动造兵 · {name}] 视角调整后造兵按钮仍不可安全点击，跳过。")
-                return "busy" if (loc["busy"]) else "fail"
+
         self._emit_frame(frame, [])
         self.driver.tap(hexb[0], hexb[1], jitter=3)
         self._log("INFO", f"[自动造兵 · {name}] 点击右侧蓝色造兵六边形 ({hexb[0]}, {hexb[1]})，进入造兵页面...")
@@ -4004,13 +4351,17 @@ class RoKTaskBot:
 
         def _try_at(pos: tuple[int, int], expect: Optional[str]) -> Optional[str]:
             self._ring_anchor = pos
-            self._tap_ref(pos[0], pos[1], wait_after=0.9, jitter=3)
+            if expect is not None:
+                self._tap_calibrated_building(pos, reason="自动造兵", wait_after=1.0, jitter=3)
+            else:
+                self._tap_ref(pos[0], pos[1], wait_after=0.9, jitter=3)
+                self._camera_dirty = True
             frame = self._capture()
             st, win = self.detect_gui_state(frame)
             if st == "VERIFICATION" and win is not None:
                 self._trigger_verification_pause(frame, win)
                 return None
-            if not self._find_pale_blue_hexes(frame):
+            if not self._find_pale_blue_hexes(frame) and not self._has_partial_bottom_hex(frame):
                 if st == "WINDOW":
                     self._dismiss_popups_safely(1)
                 return None
@@ -4130,6 +4481,61 @@ class RoKTaskBot:
         else:
             self._log("INFO", "[自动造兵] 本轮没有启动造兵（可能都在忙、资源不足或未找到对应建筑）。")
         return started
+
+    def _find_city_idle_bubbles(
+        self, frame: np.ndarray, roi_1280: tuple[int, int, int, int] = (90, 80, 1080, 500)
+    ) -> dict[str, tuple[int, int]]:
+        """Detect floating '建造' (idle builder queue) and '研究' (idle research queue) pills in Home City.
+
+        Two-stage filter:
+          1. Locate pale sage-cream pill candidates (H 20..85, S 10..85, V 145..240, w 42..95, h 20..52)
+          2. Verify exact text via OCR (prevents matching '招募', timestamps, or quest text).
+        """
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return {}
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        rx, ry, rw, rh = roi_1280
+        x0, y0 = max(0, int(rx * sx)), max(0, int(ry * sy))
+        x1, y1 = min(w, int((rx + rw) * sx)), min(h, int((ry + rh) * sy))
+        if x1 <= x0 or y1 <= y0:
+            return {}
+
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        pill = cv2.inRange(hsv, (20, 10, 145), (85, 85, 240))
+        pill = cv2.morphologyEx(pill, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        cs, _ = cv2.findContours(pill, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        cands: list[tuple[int, int, int, int]] = []
+        for c in cs:
+            bx, by, cw, ch = cv2.boundingRect(c)
+            if 42 * sx <= cw <= 95 * sx and 20 * sy <= ch <= 52 * sy and cv2.contourArea(c) >= 600 * sx * sy:
+                cands.append((x0 + bx, y0 + by, cw, ch))
+
+        found: dict[str, tuple[int, int]] = {}
+        if not cands:
+            return found
+
+        items = self._ocr_items(frame, roi_1280=roi_1280, min_conf=0.35)
+        for it in items:
+            if it.center is None:
+                continue
+            txt = self._normalize_ocr_text(it.text)
+            if not txt or len(txt) > 8:
+                continue
+            for kind, pat in self._IDLE_BUBBLE_PATTERNS.items():
+                if kind in found or not re.match(pat, txt, re.I):
+                    continue
+                ix, iy = it.center
+                if any(
+                    bx - 10 * sx <= ix <= bx + cw + 10 * sx
+                    and by - 10 * sy <= iy <= by + ch + 10 * sy
+                    for bx, by, cw, ch in cands
+                ):
+                    found[kind] = (ix, iy)
+        return found
 
     def _find_city_help_bubble(self, frame: np.ndarray) -> Optional[MatchResult]:
         """Locate a floating Alliance Help / Request Help handshake bubble in Home City."""
@@ -4801,8 +5207,14 @@ class RoKTaskBot:
         self._dismiss_popups_safely(2)
         self._ensure_home_city()
 
+        recheck_idle_bubbles: dict[str, tuple[int, int]] = {}
+        if self.config.enable_upgrade or self.config.enable_tech:
+            recheck_idle_bubbles = self._find_city_idle_bubbles(self._capture())
+
         # 1. Building upgrades
         if self.config.enable_upgrade:
+            if "build" in recheck_idle_bubbles:
+                self._log("INFO", "[终检-建筑升级] 主城仍检测到【建造】空闲气泡，立即补建/升级...")
             ok, upg_val = self._run_task_safely("终检-建筑升级", self.task_upgrade_building)
             if ok and bool(upg_val):
                 did_work = True
@@ -4810,6 +5222,8 @@ class RoKTaskBot:
 
         # 2. Tech research
         if self.config.enable_tech:
+            if "research" in recheck_idle_bubbles:
+                self._log("INFO", "[终检-科研升级] 主城仍检测到【研究】空闲气泡，立即补点研究...")
             ok, tech_val = self._run_task_safely("终检-科技研究", self.task_upgrade_tech)
             if ok and bool(tech_val):
                 did_work = True
