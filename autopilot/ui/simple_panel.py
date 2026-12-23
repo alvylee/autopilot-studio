@@ -298,9 +298,9 @@ class SimpleModePanel(QWidget):
         u_pick_row.addWidget(self._btn_clear_buildings)
         u_lay.addLayout(u_pick_row)
 
-        self._building_pos_lbl = QLabel("未指定优先建筑（将自动按网格巡检当前主城视野内建筑）")
+        self._building_pos_lbl = QLabel("未指定（请点上方按钮选择建筑，或勾选下方自动巡检）")
         self._building_pos_lbl.setWordWrap(True)
-        self._building_pos_lbl.setStyleSheet("color: #1D4ED8; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        self._building_pos_lbl.setStyleSheet("color: #B45309; font-size: 11px; font-weight: 600; border: none; background: transparent;")
         u_lay.addWidget(self._building_pos_lbl)
 
         self._cb_upgrade_auto_scan = QCheckBox("空队列时自动巡检当前视野内其他建筑（不拖镜头）")
@@ -311,6 +311,7 @@ class SimpleModePanel(QWidget):
         )
         self._cb_upgrade_auto_scan.stateChanged.connect(lambda _s: (self._refresh_building_pos_label(), self._save_user_config()))
         u_lay.addWidget(self._cb_upgrade_auto_scan)
+        self._refresh_building_pos_label()
 
         u_desc = QLabel("混合模式：优先升指定建筑（缺前置自动点「前往」）；队列仍有空位时自动逐个巡检城内其他建筑。")
         u_desc.setWordWrap(True)
@@ -396,6 +397,11 @@ class SimpleModePanel(QWidget):
         self._cb_alliance_request.setChecked(True)
         self._cb_alliance_request.setStyleSheet("font-weight: 600; color: #1E293B;")
         d_lay.addWidget(self._cb_alliance_request)
+
+        self._cb_tavern_recruit = QCheckBox("招募（酒馆免费开宝箱：仅点击蓝色【开启】按钮）")
+        self._cb_tavern_recruit.setChecked(True)
+        self._cb_tavern_recruit.setStyleSheet("font-weight: 600; color: #1E293B;")
+        d_lay.addWidget(self._cb_tavern_recruit)
 
         self._cb_tutorial = QCheckBox("自动过新手教程（跳过剧情 + 聚光灯高亮）")
         self._cb_tutorial.setChecked(False)
@@ -536,6 +542,7 @@ class SimpleModePanel(QWidget):
             enable_quests=self._cb_quests.isChecked(),
             enable_alliance_help=self._cb_alliance.isChecked(),
             enable_alliance_request=self._cb_alliance_request.isChecked(),
+            enable_tavern_recruit=self._cb_tavern_recruit.isChecked(),
             enable_profile_sync=self._cb_profile_sync.isChecked(),
             enable_city_collect=self._cb_city_collect.isChecked(),
             loop_forever=self._cb_loop.isChecked(),

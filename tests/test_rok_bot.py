@@ -2438,3 +2438,117 @@ def test_capture_resets_adb_failure_counter_on_success() -> None:
     out = bot._capture()
     assert out is frame
     assert bot._consecutive_adb_failures == 0
+
+
+def test_set_gather_search_level_auto_max_caps_taps_by_ocr_level() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot._sleep = MagicMock()
+    bot._emit_frame = MagicMock()
+    bot._match_search_pm_button = MagicMock(
+        side_effect=lambda _f, kind, **_kw: MatchResult(
+            found=True, rect=Rect(300, 400, 32, 32), confidence=0.95
+        )
+        if kind == "inc"
+        else None
+    )
+    # Current level Lv.5 -> max_taps = 7 - 5 = 2 (stops at Lv.6 when level stops rising or cap hit)
+    bot._read_search_panel_level = MagicMock(side_effect=[5, 6, 7])
+
+    res = bot._set_gather_search_level(0, POS_TAB_FOOD)
+    assert res == 7
+    assert driver.tap.call_count == 2
+
+
+def test_set_gather_search_level_skips_blind_pm_spam_when_ocr_none() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot._sleep = MagicMock()
+    bot._read_search_panel_level = MagicMock(return_value=None)
+    bot._match_search_pm_button = MagicMock(
+        return_value=MatchResult(found=True, rect=Rect(300, 400, 32, 32), confidence=0.95)
+    )
+
+    assert bot._set_gather_search_level(4, POS_TAB_FOOD) is None
+    driver.tap.assert_not_called()
+
+
+def test_chat_drawer_detection_and_dismiss_via_collapse_tab() -> None:
+    import cv2
+
+    driver = MagicMock()
+    driver.tap = MagicMock(return_value=(715, 380))
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._sleep = MagicMock()
+
+    # Build synthetic 1280x720 frame matching left-half beige chat drawer + tan '<' tab
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame[100:680, 100:690] = cv2.cvtColor(np.uint8([[[22, 48, 205]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    frame[330:430, 690:745] = cv2.cvtColor(np.uint8([[[22, 82, 165]]]), cv2.COLOR_HSV2BGR)[0, 0]
+
+    assert bot._is_chat_drawer_open(frame) is True
+    assert bot._is_chat_drawer_open(np.zeros((720, 1280, 3), dtype=np.uint8)) is False
+
+    # _dismiss_popups_safely taps POS_CHAT_COLLAPSE_BTN (715, 380) when chat drawer is open
+    clean = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(side_effect=[frame, frame, clean])
+    bot.detect_gui_state = MagicMock(side_effect=[("UNKNOWN", None), ("HOME", None)])
+    bot._dismiss_popups_safely(max_taps=2)
+
+    assert driver.tap.call_count == 1
+    tx, ty = driver.tap.call_args.args[:2]
+    assert abs(tx - 715) <= 4 and abs(ty - 380) <= 4
+
+
+def test_find_free_blue_open_buttons_filters_by_blue_color_and_exact_text() -> None:
+    import cv2
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Blue button around (400, 520)
+    frame[495:545, 330:470] = cv2.cvtColor(np.uint8([[[105, 190, 210]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    # Gold/yellow button around (820, 520) — must be ignored!
+    frame[495:545, 750:890] = cv2.cvtColor(np.uint8([[[25, 200, 220]]]), cv2.COLOR_HSV2BGR)[0, 0]
+
+    items = [
+        MatchResult(found=True, rect=Rect(370, 505, 60, 30), confidence=0.95, text="开启"),
+        MatchResult(found=True, rect=Rect(790, 505, 60, 30), confidence=0.95, text="开启"),
+        MatchResult(found=True, rect=Rect(360, 560, 80, 30), confidence=0.95, text="立即开启"),
+    ]
+    hits = bot._find_free_blue_open_buttons(frame, items)
+    assert len(hits) == 1
+    assert hits[0].center == (400, 520)
+
+
+def test_tavern_recruit_opens_free_blue_chest_and_closes() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._sleep = MagicMock()
+    bot._emit_frame = MagicMock()
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_home_city = MagicMock(return_value=True)
+    bot._get_effective_tavern_pos = MagicMock(return_value=(420, 360))
+    bot._tap_calibrated_building = MagicMock()
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    bot._ocr_items = MagicMock(return_value=[])
+    bot._check_safety_guards = MagicMock()
+    bot._read_selected_building_name = MagicMock(return_value="酒馆")
+    bot._find_blue_hex_recruit = MagicMock(
+        return_value=MatchResult(found=True, rect=Rect(480, 480, 80, 80), confidence=0.9)
+    )
+    bot._find_free_blue_open_buttons = MagicMock(
+        side_effect=[
+            [MatchResult(found=True, rect=Rect(360, 500, 70, 30), confidence=0.95, text="开启")],
+            [],
+        ]
+    )
+    bot._tap_ref = MagicMock(return_value=(640, 620))
+
+    assert bot.task_tavern_recruit() == 1
+    bot._tap_calibrated_building.assert_called_once()
+    assert driver.tap.call_count == 2  # 1 recruit hex + 1 free blue '开启'
+    bot._dismiss_popups_safely.assert_called()

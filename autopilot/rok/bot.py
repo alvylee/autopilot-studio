@@ -52,6 +52,7 @@ POS_ALLIANCE_HELP_ALL = (650, 650)
 # Modal X close fallback (center of reference WINDOW_IMG_PATH (1065, 56, 1128, 112))
 POS_MODAL_CLOSE_X = (1096, 84)
 POS_RATING_LATER_BTN = (639, 575)
+POS_CHAT_COLLAPSE_BTN = (715, 380)      # Right-center '<' pull-tab on left-half Alliance/World chat drawer
 POS_RECONNECT_CONFIRM = (637, 482)      # Real 1280x720 center of cyan "确定" button in disconnect modal
 ROI_RECONNECT_BTN = (420, 400, 440, 150)
 # Governor profile modal (measured from real 1280x720 game viewport)
@@ -142,6 +143,7 @@ class RoKConfig:
     profiles_path: str = "workflows/rok_profiles.json"
 
     enable_city_collect: bool = True
+    enable_tavern_recruit: bool = True
     city_collect_interval_minutes: float = 30.0
 
     gather_mode: str = "by_type"  # "by_type" (existing search) | "nearby" (zoom/pan & tap closest visible node)
@@ -737,7 +739,45 @@ class RoKTaskBot:
             self._tap_ref(*POS_RATING_LATER_BTN, wait_after=1.0, jitter=3)
             return True
 
+        # 5. Accidental left-half Alliance/World Chat drawer -> tap right-center '<' pull-tab
+        if self._is_chat_drawer_open(frame, ocr_list):
+            tx, ty = self._tap_ref(*POS_CHAT_COLLAPSE_BTN, wait_after=0.7, jitter=3)
+            self._log(
+                "INFO",
+                f"[弹窗处理] 检测到聊天界面展开，已点击右侧中间 [<] 关闭 ({tx}, {ty})。",
+            )
+            return True
+
         return False
+
+    def _is_chat_drawer_open(
+        self, frame: np.ndarray, items: Optional[list[MatchResult]] = None
+    ) -> bool:
+        """Detect the left-half Alliance/World Chat drawer (beige body + right-center '<' tab)."""
+        if items:
+            if (
+                self._find_regex_in_items(
+                    items,
+                    r"加入了群聊|离开了群聊|今日收购价|【联盟】|\[\s*联盟\s*\]|\[王国\]|joined\s+the\s+chat|left\s+the\s+chat",
+                )
+                is not None
+            ):
+                return True
+        if frame is None or frame.ndim != 3:
+            return False
+        import cv2
+
+        body_roi = self._scale_roi(frame, (140, 150, 480, 460))
+        tab_roi = self._scale_roi(frame, (690, 340, 50, 80))
+        body = frame[body_roi.y : body_roi.y + body_roi.h, body_roi.x : body_roi.x + body_roi.w]
+        tab = frame[tab_roi.y : tab_roi.y + tab_roi.h, tab_roi.x : tab_roi.x + tab_roi.w]
+        if body.size == 0 or tab.size == 0:
+            return False
+        body_hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
+        tab_hsv = cv2.cvtColor(tab, cv2.COLOR_BGR2HSV)
+        body_beige = float(cv2.inRange(body_hsv, (12, 18, 165), (35, 95, 240)).mean()) / 255.0
+        tab_tan = float(cv2.inRange(tab_hsv, (12, 35, 110), (35, 130, 200)).mean()) / 255.0
+        return body_beige >= 0.55 and tab_tan >= 0.30
 
     def _has_gray_back_button_top_left(self, frame: np.ndarray) -> bool:
         """True when top-left has the gray square '<' back button (not the red/gold avatar)."""
@@ -779,6 +819,15 @@ class RoKTaskBot:
             if state in ("HOME", "MAP"):
                 # Cleanly on main City or World Map HUD — nothing to close!
                 break
+
+            # Fast color-only check for left-half chat drawer (no OCR needed)
+            if self._is_chat_drawer_open(frame):
+                tx, ty = self._tap_ref(*POS_CHAT_COLLAPSE_BTN, wait_after=0.7, jitter=3)
+                self._log(
+                    "INFO",
+                    f"[弹窗处理] 检测到聊天界面展开，已点击右侧中间 [<] 关闭 ({tx}, {ty})。",
+                )
+                continue
 
             # Always check foreground safety/reconnect dialogs BEFORE tapping any 'X'
             if state == "UNKNOWN":
@@ -1214,9 +1263,15 @@ class RoKTaskBot:
                 return None
 
             start_lv = cur_lv
+            if cur_lv is not None and cur_lv >= 7:
+                self._log("INFO", f"[野外采集] 搜索面板已处于最高矿级（Lv.{cur_lv}）。")
+                return cur_lv
+            # OCR-bounded tap cap: avoid hammering '+' when level is already high or OCR returns None.
+            max_taps = max(1, 7 - cur_lv) if cur_lv is not None else 3
             taps = 0
+            consecutive_none = 0
             used_tpl_inc = False
-            for _ in range(7):
+            for _ in range(max_taps):
                 self._check_control()
                 inc_hit = _match_btn("increasing_button.png", frame)
                 if inc_hit is not None and inc_hit.center is not None:
@@ -1236,12 +1291,16 @@ class RoKTaskBot:
                 self._sleep(0.28)
                 frame = self._capture()
                 new_lv = self._read_search_panel_level(frame, tab_pos)
-                if cur_lv is not None and new_lv is not None:
-                    if new_lv <= cur_lv:
+                if new_lv is None:
+                    consecutive_none += 1
+                    if cur_lv is None and consecutive_none >= 2:
+                        self._log("INFO", "[野外采集] 连续未识别到矿点等级，提前停止点 + 号。")
+                        break
+                else:
+                    consecutive_none = 0
+                    if cur_lv is not None and new_lv <= cur_lv:
                         cur_lv = new_lv
                         break
-                    cur_lv = new_lv
-                elif new_lv is not None:
                     cur_lv = new_lv
 
             if taps > 0:
@@ -1292,37 +1351,12 @@ class RoKTaskBot:
             )
             return cur_lv
 
-        # Fallback when OCR couldn't read level text, using +/- template visibility
-        if inc_hit is None and dec_hit is None:
-            return None
-        if desired >= 6 and inc_hit is not None:
-            for _ in range(6):
-                btn = _match_btn("increasing_button.png", frame)
-                if btn is None or btn.center is None:
-                    break
-                self.driver.tap(btn.center[0], btn.center[1], jitter=2)
-                self._sleep(0.25)
-                frame = self._capture()
-            self._log("INFO", f"[野外采集] 已通过 + 按钮将搜索等级调至最高级（目标 Lv.{desired}）。")
-            return desired
-
-        # Reset down to Lv.1 via '-', then step up (desired - 1) times via '+'
-        for _ in range(6):
-            btn = _match_btn("decreasing_button.png", frame)
-            if btn is None or btn.center is None:
-                break
-            self.driver.tap(btn.center[0], btn.center[1], jitter=2)
-            self._sleep(0.22)
-            frame = self._capture()
-        for _ in range(desired - 1):
-            btn = _match_btn("increasing_button.png", frame)
-            if btn is None or btn.center is None:
-                break
-            self.driver.tap(btn.center[0], btn.center[1], jitter=2)
-            self._sleep(0.22)
-            frame = self._capture()
-        self._log("INFO", f"[野外采集] 已通过 +/- 按钮将搜索等级设为 Lv.{desired}。")
-        return desired
+        # OCR couldn't read current level: avoid blind 6x '-' + (desired-1)x '+' tapping spam.
+        self._log(
+            "WARN",
+            f"[野外采集] 未能识别当前矿点等级，跳过盲目连点加减号，直接按当前等级搜索（目标 Lv.{desired}）。",
+        )
+        return None
 
     def _parse_march_time_seconds(self, items: list[MatchResult]) -> Optional[int]:
         """Extract march travel duration in seconds (HH:MM:SS or MM:SS) from March button OCR items."""
@@ -5231,6 +5265,148 @@ class RoKTaskBot:
         adj_y = max(110, min(REF_H - 110, adj_y))
         return self._tap_ref(adj_x, adj_y, wait_after=wait_after, jitter=3)
 
+    def _get_effective_tavern_pos(self) -> Optional[tuple[int, int]]:
+        prof = self.current_profile
+        if prof is None:
+            return None
+        pt = prof.first_pos("酒馆")
+        return (int(pt[0]), int(pt[1])) if pt is not None else None
+
+    def _find_blue_hex_recruit(self, frame: np.ndarray) -> Optional[MatchResult]:
+        """Locate the Tavern blue magnifying-glass Recruit hexagon (1 pitch right of green Upgrade hex)."""
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return None
+        green = self._find_green_hex_upgrade(frame, roi_1280=(0, 100, 1280, 620))
+        if green is None or green.rect is None:
+            return None
+        h, w = frame.shape[:2]
+        g = green.rect
+        sc = min(w / float(REF_W), h / float(REF_H))
+        pitch = int(round(135 * sc))
+        cx = g.x + g.w // 2 + pitch
+        cy = g.y + g.h // 2
+        half = int(round(42 * sc))
+        x0, x1 = cx - half, cx + half
+        y0, y1 = cy - half, cy + half
+        if x0 < 0 or y0 < 0 or x1 > w or y1 > h:
+            return None
+        patch = frame[y0:y1, x0:x1]
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        bluish = cv2.inRange(hsv, (90, 25, 120), (130, 255, 255))
+        if cv2.countNonZero(bluish) / float(bluish.size) < 0.20:
+            return None
+        return MatchResult(
+            found=True,
+            rect=Rect(cx - half, cy - half, 2 * half, 2 * half),
+            confidence=0.72,
+            text="",
+            label="酒馆蓝色放大镜招募按钮",
+        )
+
+    def _find_free_blue_open_buttons(
+        self, frame: np.ndarray, items: list[MatchResult]
+    ) -> list[MatchResult]:
+        """Return OCR hits reading '开启'/'Open' ONLY when seated on a blue button (never gems/keys)."""
+        import cv2
+
+        if frame is None or frame.ndim != 3 or not items:
+            return []
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        pad_x, pad_y = max(24, int(round(65 * sx))), max(12, int(round(24 * sy)))
+        hits: list[MatchResult] = []
+        for it in items:
+            if it.center is None:
+                continue
+            txt = self._normalize_ocr_text(it.text)
+            if not re.match(r"^(?:开启|開啟|Open)$", txt, re.I):
+                continue
+            cx, cy = it.center
+            x0, x1 = max(0, cx - pad_x), min(w, cx + pad_x)
+            y0, y1 = max(0, cy - pad_y), min(h, cy + pad_y)
+            patch = frame[y0:y1, x0:x1]
+            if patch.size == 0:
+                continue
+            hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+            blue_mask = cv2.inRange(hsv, (88, 60, 100), (128, 255, 255))
+            if cv2.countNonZero(blue_mask) / float(blue_mask.size) >= 0.25:
+                hits.append(it)
+        hits.sort(key=lambda r: r.center[0] if r.center else 0)
+        return hits
+
+    def task_tavern_recruit(self) -> int:
+        """Open calibrated Tavern -> tap blue magnifying-glass Recruit hex -> claim free blue '开启' chests."""
+        self._set_task("招募（酒馆免费开宝箱）")
+        self._log("INFO", ">>> 开始任务：招募（酒馆免费开启宝箱）")
+        tavern_pos = self._get_effective_tavern_pos()
+        if not tavern_pos:
+            self._log("INFO", "[招募] 当前档案尚未标定【酒馆】坐标，跳过本轮。")
+            return 0
+
+        self._dismiss_popups_safely(2)
+        if not self._ensure_home_city():
+            self._log("WARN", "[招募] 未能返回主城，跳过本轮招募。")
+            return 0
+
+        tx, ty = tavern_pos
+        self._ring_anchor = (tx, ty)
+        self._tap_calibrated_building((tx, ty), reason="招募", wait_after=1.1, jitter=4)
+        chk_frame = self._capture()
+        chk_items = self._ocr_items(chk_frame)
+        self._check_safety_guards(chk_frame, chk_items)
+
+        selected_name = self._read_selected_building_name(chk_frame, chk_items)
+        if selected_name and not re.search(r"酒馆|Tavern", selected_name, re.I):
+            self._log(
+                "WARN",
+                f"[招募] 误点到了【{selected_name}】（目标应为【酒馆】），已取消选中并跳过本轮。",
+            )
+            self._deselect_building()
+            return 0
+
+        rec_hex = self._find_blue_hex_recruit(chk_frame)
+        if rec_hex is None or rec_hex.center is None:
+            self._log("WARN", "[招募] 未在酒馆操作环检测到蓝色放大镜【招募】按钮，跳过本轮。")
+            self._deselect_building()
+            return 0
+
+        self._emit_frame(chk_frame, [rec_hex])
+        self.driver.tap(rec_hex.center[0], rec_hex.center[1], jitter=3)
+        self._log(
+            "INFO",
+            f"[招募] 点击酒馆蓝色放大镜【招募】按钮 ({rec_hex.center[0]}, {rec_hex.center[1]})，正在进入招募界面...",
+        )
+        self._sleep(1.4)
+
+        opened = 0
+        for _ in range(3):
+            self._check_control()
+            rec_frame = self._capture()
+            rec_items = self._ocr_items(rec_frame, roi_1280=(80, 120, 1120, 560), min_conf=0.35)
+            self._check_safety_guards(rec_frame, rec_items)
+            btns = self._find_free_blue_open_buttons(rec_frame, rec_items)
+            if not btns:
+                break
+            btn = btns[0]
+            if btn.center is None:
+                break
+            self._emit_frame(rec_frame, [btn])
+            self.driver.tap(btn.center[0], btn.center[1], jitter=3)
+            opened += 1
+            self._log(
+                "SUCCESS",
+                f"[招募] 检测到蓝色【开启】按钮 ({btn.center[0]}, {btn.center[1]})，免费开启宝箱（第 {opened} 个）...",
+            )
+            self._sleep(1.8)
+            # Dismiss reward popup/animation if shown (tap lower blank area, never BACK)
+            self._tap_ref(640, 620, wait_after=0.9, jitter=8)
+
+        self._dismiss_popups_safely(2)
+        self._log("INFO", f"[招募] 本轮共免费开启 {opened} 个酒馆宝箱。")
+        return opened
+
     def _get_effective_academy_pos(self) -> Optional[tuple[int, int]]:
         """Prefer current Governor profile's Academy coordinate; fallback to global config."""
         prof = getattr(self, "current_profile", None)
@@ -5507,6 +5683,15 @@ class RoKTaskBot:
                             any_action_succeeded = True
                     else:
                         summary_parts.append("任务领取: 已跳过(异常)")
+                if self.config.enable_tavern_recruit:
+                    ok, rec_val = self._run_task_safely("招募", self.task_tavern_recruit)
+                    if ok:
+                        rec_cnt = int(rec_val or 0)
+                        summary_parts.append(f"招募: {rec_cnt}次")
+                        if rec_cnt > 0:
+                            any_action_succeeded = True
+                    else:
+                        summary_parts.append("招募: 已跳过(异常)")
                 if self.config.enable_alliance_help:
                     ok, _ = self._run_task_safely("联盟帮助", self.task_alliance_help)
                     if ok:

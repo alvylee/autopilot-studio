@@ -135,13 +135,16 @@ class MainWindow(QMainWindow):
                 except Exception as exc:
                     self._append_log("WARN", f"加载默认顺序流程失败: {exc}")
 
-        # Auto-connect first built-in demo simulator on launch (unless an ADB emulator is already online)
+        # Only auto-connect when a real ADB emulator is online; never fall back to built-in mock simulator.
         first_adb = next((i for i, d in enumerate(self._devices) if d.driver_type == "adb"), -1)
         if first_adb >= 0:
             self._device_combo.setCurrentIndex(first_adb)
             self._connect_selected_device()
-        elif self._devices and self._devices[0].driver_type in ("mock_slg_full", "mock_slg", "mock"):
-            self._connect_selected_device()
+        else:
+            self._append_log(
+                "WARN",
+                "未检测到在线 ADB 模拟器，已禁用自动连接内置演示模拟器。请启动 MuMu 后点击【一键连接 MuMu】或【手动连 ADB】。",
+            )
 
         self._apply_ui_mode(simple=True)
 
