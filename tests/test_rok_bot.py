@@ -1925,3 +1925,146 @@ def test_find_city_resource_bubbles_prefers_yellow_full_and_classifies_types() -
     # Yellow full bubbles must sort before white bubbles
     assert hits[0]["is_full"] is True
     assert {h["type"] for h in hits} >= {"wood", "food"}
+
+
+def test_is_patch_dimmed_rejects_dark_background_x() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    # Dimmed background X (mean V ~25.5 like real disconnect overlay)
+    dim_frame = np.full((720, 1280, 3), 26, dtype=np.uint8)
+    assert bot._is_patch_dimmed(dim_frame, Rect(1070, 60, 50, 50), min_mean_v=110.0) is True
+
+    # Active foreground X (bright beige header mean V ~200)
+    bright_frame = np.full((720, 1280, 3), 200, dtype=np.uint8)
+    assert bot._is_patch_dimmed(bright_frame, Rect(1070, 60, 50, 50), min_mean_v=110.0) is False
+
+
+def test_dismiss_popups_handles_disconnect_over_dimmed_modal() -> None:
+    from unittest.mock import MagicMock
+    from autopilot.rok.bot import ROI_MODAL_CLOSE_X
+
+    driver = MagicMock()
+    driver.is_connected = True
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.full((720, 1280, 3), 26, dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot._match_templates = MagicMock(
+        side_effect=lambda *a, **kw: (
+            MatchResult(found=True, rect=Rect(1070, 60, 50, 50), confidence=0.88, label="window.png")
+            if kw.get("roi_1280") == ROI_MODAL_CLOSE_X
+            else None
+        )
+    )
+    bot._ocr_items = MagicMock(
+        return_value=[
+            MatchResult(found=True, rect=Rect(540, 220, 200, 40), confidence=0.98, text="网络已断开"),
+            MatchResult(found=True, rect=Rect(470, 355, 340, 40), confidence=0.97, text="请点击确定重新连接。"),
+            MatchResult(found=True, rect=Rect(580, 462, 120, 40), confidence=0.98, text="确定"),
+        ]
+    )
+    bot._sleep = MagicMock()
+
+    bot._dismiss_popups_safely(max_taps=1)
+
+    tx, ty = driver.tap.call_args.args[:2]
+    assert abs(tx - 640) <= 25 and ty >= 450
+
+
+def test_gather_nearby_aborts_when_not_on_world_map() -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig(gather_mode="nearby"))
+    bot._dismiss_popups_safely = MagicMock()
+    bot._ensure_world_map = MagicMock(return_value=False)
+    bot._find_visible_map_resource_nodes = MagicMock()
+
+    assert bot.task_gather_nearby() == 0
+    bot._find_visible_map_resource_nodes.assert_not_called()
+
+
+def test_tech_tab_switch_uses_left_blue_ribbons() -> None:
+    from unittest.mock import MagicMock
+    from autopilot.rok.bot import POS_TECH_TAB_ECONOMY, POS_TECH_TAB_MILITARY
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig(tech_priority="military"))
+    assert POS_TECH_TAB_ECONOMY == (68, 182)
+    assert POS_TECH_TAB_MILITARY == (79, 305)
+    assert bot.config.tech_priority == "military"
+
+
+def test_locate_train_button_detects_upgrading_two_hex_ring() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # Paint a gold '>>' speedup hexagon at (463, 449), +153px right of Info 'i' (310, 451)
+    frame[409:489, 418:508] = (20, 210, 250)  # bright gold in BGR
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(310, 451, 102, 108)])
+
+    loc = bot._locate_train_button(frame, None)
+    assert loc["hex"] is None
+    assert loc["busy"] is True
+    assert loc["upgrading"] is True
+
+
+def test_locate_train_button_accepts_two_pale_blue_hexes_265px_apart() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(697, 386, 102, 109), (962, 385, 101, 108)])
+
+    loc = bot._locate_train_button(frame, None)
+    assert loc["hex"] == (962, 385, 101, 108)
+    assert loc["upgrading"] is False
+    assert loc["busy"] is False
+
+
+def test_locate_train_button_never_taps_lone_info_hex() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(310, 451, 102, 108)])
+
+    loc = bot._locate_train_button(frame, None)
+    assert loc["hex"] is None
+    assert loc["busy"] is False
+    assert loc["upgrading"] is False
+
+
+def test_builder_management_ignores_extra_builder_rental_timer() -> None:
+    from unittest.mock import MagicMock
+
+    bot = RoKTaskBot(MagicMock(), RoKConfig())
+    items = [
+        MatchResult(found=True, rect=Rect(380, 210, 320, 30), confidence=0.98, text="您的建造队列正处于空闲状态"),
+        MatchResult(found=True, rect=Rect(450, 255, 260, 25), confidence=0.95, text="工人们已经准备好开始新的工作"),
+        MatchResult(found=True, rect=Rect(880, 235, 110, 40), confidence=0.98, text="建造"),
+        MatchResult(found=True, rect=Rect(380, 370, 320, 30), confidence=0.98, text="您的建造队列正处于空闲状态"),
+        MatchResult(found=True, rect=Rect(450, 415, 280, 25), confidence=0.95, text="额外建筑工人剩余时间：14:40:47"),
+        MatchResult(found=True, rect=Rect(880, 395, 110, 40), confidence=0.98, text="建造"),
+    ]
+    assert bot._parse_builder_status_from_ocr(items) is True
+
+
+def test_builder_hut_taps_rightmost_hammer_hex_not_left_info() -> None:
+    from unittest.mock import MagicMock
+
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._get_builder_hut_anchor = MagicMock(return_value={"view": "center", "x": 650, "y": 240, "dx": 0.0, "dy": 0.0, "zoom": 0})
+    bot._ensure_home_city = MagicMock()
+    bot._deselect_building = MagicMock()
+    bot._dismiss_popups_safely = MagicMock()
+    bot._tap_building_anchor = MagicMock()
+    bot._capture = MagicMock(return_value=np.zeros((720, 1280, 3), dtype=np.uint8))
+    # Left = 'i' info (x=590), Right = hammer+gear (x=760)
+    bot._find_pale_blue_hexes = MagicMock(return_value=[(590, 360, 100, 110), (760, 360, 100, 110)])
+    bot._is_builder_management_modal_open = MagicMock(return_value=True)
+    bot._ocr_items = MagicMock(return_value=[MatchResult(found=True, rect=Rect(380, 210, 320, 30), confidence=0.98, text="您的建造队列正处于空闲状态")])
+
+    assert bot._check_builder_hut_has_idle() is True
+    assert driver.tap.call_args.args[:2] == (760, 360)

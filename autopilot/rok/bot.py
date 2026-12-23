@@ -64,6 +64,10 @@ POS_SUBPAGE_BACK_LEFT = (42, 39)
 ROI_SUBPAGE_BACK_BTN = (8, 8, 72, 66)
 ROI_APPEARANCE_LEFT = (120, 120, 260, 560)
 ROI_APPEARANCE_RIGHT = (860, 100, 320, 220)
+# Academy tech tree left-side blue ribbon tabs (measured from real 1280x720 screenshot)
+POS_TECH_TAB_ECONOMY = (68, 182)        # Upper blue ribbon: Economy (coin + pie icon)
+POS_TECH_TAB_MILITARY = (79, 305)       # Lower blue ribbon: Military (sword + shield icon)
+ROI_TOP_BAR_STATE = (120, 0, 440, 95)   # World map "#XXXX X:.. Y:.." vs Home City "青铜时代"
 # Canonical city camera viewpoints: view_name -> (x1, y1, x2, y2, duration_ms)
 # NOTE: Finger drags UP (y2 < y1) move camera SOUTH (lifts bottom buildings above chat bar).
 CITY_CAMERA_SWIPES: dict[str, Optional[tuple[int, int, int, int, int]]] = {
@@ -506,6 +510,21 @@ class RoKTaskBot:
 
     # --- GuiDetector-style Core State Recognition (HOME / MAP / WINDOW / VERIFICATION) ---
 
+    @staticmethod
+    def _is_patch_dimmed(frame: np.ndarray, rect: Rect, min_mean_v: float = 110.0) -> bool:
+        """True if a matched UI patch is darkened behind a modal overlay (e.g. mean V ~25.5 vs active >130)."""
+        import cv2
+
+        if frame is None or frame.ndim != 3:
+            return False
+        h, w = frame.shape[:2]
+        x0, y0 = max(0, rect.x), max(0, rect.y)
+        x1, y1 = min(w, rect.x + rect.w), min(h, rect.y + rect.h)
+        if x1 <= x0 or y1 <= y0:
+            return False
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        return float(hsv[:, :, 2].mean()) < min_mean_v
+
     def detect_gui_state(self, frame: np.ndarray) -> tuple[str, Optional[MatchResult]]:
         """Identify RoK screen state using language-independent MIT core icon templates."""
         # 1. Verification check (strictly for pause & alert — never bypass!)
@@ -523,7 +542,9 @@ class RoKTaskBot:
         if ver_hit is not None:
             return "VERIFICATION", ver_hit
 
-        # 2. Bottom-left Home (globe -> currently in City) vs Map (castle -> currently on World Map)
+        # 2. Bottom-left circular blue toggle:
+        #    - Map/globe icon (map_button_0.png) => currently in HOME City
+        #    - Castle icon (home_button_0.png)   => currently on World MAP
         home_hit = self._match_templates(
             frame, ("map_button_0.png", "map_button.png"), threshold=0.74, roi_1280=ROI_HOME_MAP_BTN
         )
@@ -531,10 +552,12 @@ class RoKTaskBot:
             frame, ("home_button_0.png", "home_button.png"), threshold=0.74, roi_1280=ROI_HOME_MAP_BTN
         )
 
-        # 3. Modal close 'X' button (checked across top-right modal header region)
+        # 3. Modal close 'X' button (ignore dimmed background 'X' behind foreground dialogs!)
         win_hit = self._match_templates(
             frame, ("window.png",), threshold=0.72, roi_1280=ROI_MODAL_CLOSE_X
         )
+        if win_hit is not None and self._is_patch_dimmed(frame, win_hit.rect, min_mean_v=110.0):
+            win_hit = None
         if win_hit is not None:
             return "WINDOW", win_hit
 
@@ -544,6 +567,13 @@ class RoKTaskBot:
             return "HOME", home_hit
         if map_hit is not None:
             return "MAP", map_hit
+
+        # 4. Top-bar text fallback if bottom-left icon is occluded by notification badge
+        top_items = self._ocr_items(frame, roi_1280=ROI_TOP_BAR_STATE, min_conf=0.35)
+        if self._find_regex_in_items(top_items, r"X\s*:\s*\d+|Y\s*:\s*\d+|#\d+"):
+            return "MAP", None
+        if self._find_regex_in_items(top_items, r"(?:石器|青铜|铁器|黑铁|封建|城堡|工业|时代|Age)"):
+            return "HOME", None
 
         return "UNKNOWN", None
 
@@ -558,8 +588,11 @@ class RoKTaskBot:
         self.pause()
         self._check_control()
 
-    def _check_safety_guards(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> None:
-        """Pause and alert human on verification popups; cancel exit-game prompts; reconnect network."""
+    def _check_safety_guards(self, frame: np.ndarray, items: Optional[list[MatchResult]] = None) -> bool:
+        """Pause and alert human on verification popups; cancel exit-game prompts; reconnect network.
+
+        Returns True when a foreground safety/reconnect dialog was handled.
+        """
         # 1a. Fast template check for verification dialog
         ver_tpl = self._match_templates(
             frame,
@@ -569,7 +602,7 @@ class RoKTaskBot:
         )
         if ver_tpl is not None:
             self._trigger_verification_pause(frame, ver_tpl)
-            return
+            return True
 
         ocr_list = items if items is not None else self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
 
@@ -577,7 +610,7 @@ class RoKTaskBot:
         verify_hit = self._find_regex_in_items(ocr_list, r"验证|Verification|\bVerify\b")
         if verify_hit is not None:
             self._trigger_verification_pause(frame, verify_hit)
-            return
+            return True
 
         # 2. Accidental Exit Game prompt -> click Cancel
         exit_hit = self._find_regex_in_items(ocr_list, r"退出游戏|Quit\s*Game|Exit\s*Game")
@@ -587,7 +620,7 @@ class RoKTaskBot:
                 self.driver.tap(cancel_hit.center[0], cancel_hit.center[1], jitter=3)
                 self._log("WARN", "检测到退出游戏弹窗，已自动点击【取消】。")
                 self._sleep(0.6)
-                return
+                return True
 
         # 3. Network disconnect/reconnect dialog -> click the cyan "确定/OK/Reconnect" button (NOT body text!)
         disc_hit = self._find_regex_in_items(
@@ -620,6 +653,9 @@ class RoKTaskBot:
                 tx, ty = self._tap_ref(*POS_RECONNECT_CONFIRM, wait_after=0.0)
                 self._log("WARN", f"检测到断线重连弹窗，已按兜底坐标点击【确定】({tx}, {ty})。")
             self._sleep(2.5)
+            return True
+
+        return False
 
     def _has_gray_back_button_top_left(self, frame: np.ndarray) -> bool:
         """True when top-left has the gray square '<' back button (not the red/gold avatar)."""
@@ -661,6 +697,15 @@ class RoKTaskBot:
             if state in ("HOME", "MAP"):
                 # Cleanly on main City or World Map HUD — nothing to close!
                 break
+
+            # Always check foreground safety/reconnect dialogs BEFORE tapping any 'X'
+            if state == "UNKNOWN":
+                items = self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
+                if self._check_safety_guards(frame, items):
+                    continue
+            else:
+                items = None
+
             if state == "WINDOW" and hit is not None and hit.center is not None:
                 self._emit_frame(frame, [hit])
                 self.driver.tap(hit.center[0], hit.center[1], jitter=3)
@@ -675,8 +720,9 @@ class RoKTaskBot:
                 continue
 
             # Unknown state: inspect modal OCR before touching anything
-            items = self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
-            self._check_safety_guards(frame, items)
+            if items is None:
+                items = self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
+                self._check_safety_guards(frame, items)
             close_btn = self._find_regex_in_items(items, r"取消|关闭|\bCancel\b|\bClose\b")
             if close_btn is not None and close_btn.center is not None:
                 self.driver.tap(close_btn.center[0], close_btn.center[1], jitter=3)
@@ -798,6 +844,14 @@ class RoKTaskBot:
                     self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
                 continue
             self._dismiss_popups_safely(1)
+            frame2 = self._capture()
+            top_items = self._ocr_items(frame2, roi_1280=ROI_TOP_BAR_STATE, min_conf=0.35)
+            if self._find_regex_in_items(top_items, r"X\s*:\s*\d+|Y\s*:\s*\d+|#\d+"):
+                return True
+            if self._find_regex_in_items(top_items, r"(?:石器|青铜|铁器|黑铁|封建|城堡|工业|时代|Age)"):
+                self._log("INFO", "顶部检测到主城时代名，正在点击左下角切换至野外大地图...")
+                self._tap_ref(*POS_HOME_MAP_TOGGLE, wait_after=2.0)
+                continue
             return False
         return False
 
@@ -1707,7 +1761,9 @@ class RoKTaskBot:
         self._set_task("就近野外采集")
         self._log("INFO", ">>> 开始任务：就近野外采集（自动缩放/拖动识别附近矿点）")
         self._dismiss_popups_safely(2)
-        self._ensure_world_map()
+        if not self._ensure_world_map():
+            self._log("WARN", "[就近采集] 未能确认进入野外大地图（仍在主城或弹窗中），中止本轮就近采集以防误点。")
+            return 0
 
         # Optional zoom out (mouse wheel on PC/MuMu window; gracefully skipped on pure ADB)
         if self.driver.zoom("out", steps=2):
@@ -2543,36 +2599,48 @@ class RoKTaskBot:
                 return {"view": "center", "x": pt[0], "y": pt[1], "dx": 0.0, "dy": 0.0, "zoom": 0}
         return None
 
+    def _is_builder_management_modal_open(self, frame: np.ndarray) -> bool:
+        """True only when the real '建筑工人管理' (Builder Management) modal is open."""
+        items = self._ocr_items(frame, roi_1280=(420, 40, 440, 90), min_conf=0.35)
+        return self._find_regex_in_items(items, r"建筑工人管理|Builder\s*Management|Builders?") is not None
+
     def _parse_builder_status_from_ocr(self, items: list[MatchResult]) -> Optional[bool]:
-        """Parse Builder's Hut panel OCR items.
+        """Parse ONLY the inside of the '建筑工人管理' modal.
 
         Returns:
-          - True:  at least one builder is confirmed IDLE
-          - False: all visible builder slots appear BUSY (countdown/building, no idle)
-          - None:  unclear / unrecognized panel
+          - True:  at least one builder queue is confirmed IDLE
+          - False: confirmed busy (no idle queue AND active building text, ignoring extra-builder lease timer)
+          - None:  unrecognized / unclear
         """
         texts = [self._normalize_ocr_text(it.text) for it in items if it.text]
         if not texts:
             return None
         joined = " ".join(texts)
 
-        # Explicitly idle keyword -> definitely has a free builder
-        if re.search(r"空闲|空閒|\bIdle\b|可升级|可建造|去建造", joined, re.I):
+        # 1. Explicit idle indicators ("您的建造队列正处于空闲状态" + "建造" button)
+        if re.search(r"空闲状态|正处于空闲|空闲|空閒|准备好了|准备开始新|\bIdle\b|ready\s*to\s*start", joined, re.I):
+            return True
+        if any(re.fullmatch(r"建造|Build", t, re.I) for t in texts):
             return True
 
-        # Only timer/building text with no idle keyword -> all builders busy
-        has_timer = re.search(r"\d{1,2}\s*[:：]\s*\d{2}\s*[:：]\s*\d{2}", joined) is not None
-        has_busy_word = re.search(r"建造中|升级中|建设中|\bBuilding\b|\bUpgrading\b", joined, re.I) is not None
-        if has_timer or has_busy_word:
+        # 2. Strip the extra-builder rental countdown line ("额外建筑工人剩余时间：14:40:47")
+        #    so it is NEVER mistaken for an active construction timer!
+        filtered = [t for t in texts if not re.search(r"额外建筑工人|剩余时间|Extra\s*Builder", t, re.I)]
+        filtered_joined = " ".join(filtered)
+
+        # 3. Only declare all-busy if non-rental text explicitly shows active building/upgrading
+        has_active_word = re.search(r"建造中|升级中|建设中|\bBuilding\b|\bUpgrading\b|前往|加速", filtered_joined, re.I)
+        has_active_timer = re.search(r"\d{1,2}\s*[:：]\s*\d{2}\s*[:：]\s*\d{2}", filtered_joined)
+        if has_active_word or has_active_timer:
             return False
 
         return None
 
     def _check_builder_hut_has_idle(self) -> bool:
-        """Tap Builder's Hut to confirm builder availability before running upgrades.
+        """Open Builder's Hut -> tap RIGHT pale-blue hammer/gear hex -> verify '建筑工人管理' modal.
 
-        Conservative default: returns True (allow upgrade task to proceed) if hut position
-        is unknown or OCR is inconclusive.
+        Conservative default: returns True (allow upgrade task to proceed) if the hut coordinate is
+        missing, the hammer hex isn't found, or the modal fails to open / parse.
         """
         anchor = self._get_builder_hut_anchor()
         if anchor is None:
@@ -2582,39 +2650,52 @@ class RoKTaskBot:
         self._ensure_home_city()
         self._deselect_building()
 
+        # 1) Tap Builder's Hut to open its 2-hex ring (left='i', right=hammer+gear)
         if hasattr(self, "_tap_building_anchor"):
-            self._tap_building_anchor(anchor, wait_after=0.7)
+            self._tap_building_anchor(anchor, wait_after=0.75)
         else:
-            self._tap_ref(int(anchor["x"]), int(anchor["y"]), wait_after=0.7)
+            self._tap_ref(int(anchor["x"]), int(anchor["y"]), wait_after=0.75)
 
-        frame = self._capture()
-        items = self._ocr_items(frame, roi_1280=(150, 90, 980, 560), min_conf=0.3)
-        self._check_safety_guards(frame, items)
-
-        # If selecting the hut opened a bottom ring instead of a modal, tap Info / leftmost pale-blue hex
-        status = self._parse_builder_status_from_ocr(items)
-        if status is None and self._has_open_building_ring(frame):
-            hexes = sorted(self._find_pale_blue_hexes(frame), key=lambda b: b[0])
-            if hexes:
-                cx, cy, _bw, _bh = hexes[0]
-                self.driver.tap(cx, cy, jitter=4)
-                self._sleep(0.65)
-                frame = self._capture()
-                items = self._ocr_items(frame, roi_1280=(150, 90, 980, 560), min_conf=0.3)
-                status = self._parse_builder_status_from_ocr(items)
-
-        # Always close modal / deselect ring cleanly (never Android BACK)
-        self._deselect_building()
-        self._dismiss_popups_safely(2)
-
-        if status is False:
-            self._log("INFO", "[建筑升级] 工人小屋显示所有工人均在建造中，跳过本轮建筑升级。")
-            return False
-        if status is True:
-            self._log("INFO", "[建筑升级] 工人小屋确认存在空闲工人，继续执行建筑升级。")
+        ring_frame = self._capture()
+        # Only proceed if we actually have >= 2 pale-blue hexes (NEVER tap left 'i' info button!)
+        hexes = sorted(self._find_pale_blue_hexes(ring_frame), key=lambda b: b[0])
+        if len(hexes) < 2:
+            self._log(
+                "WARN",
+                f"[建筑升级] 点击工人小屋后检测到 {len(hexes)} 个浅蓝六边形（需≥2个以锁定右侧锤子按钮），保守继续升级。",
+            )
+            self._deselect_building()
             return True
 
-        self._log("WARN", "[建筑升级] 未能明确解析工人小屋状态，保守继续执行原升级逻辑。")
+        # 2) Tap the RIGHTMOST pale-blue hexagon (hammer + gear icon)
+        hx, hy, _hw, _hh = hexes[-1]
+        self.driver.tap(hx, hy, jitter=5)
+        self._sleep(0.8)
+
+        # 3) Confirm the real '建筑工人管理' modal is open BEFORE reading any status text!
+        modal_frame = self._capture()
+        if not self._is_builder_management_modal_open(modal_frame):
+            self._log("WARN", "[建筑升级] 未确认打开【建筑工人管理】弹窗，保守继续执行原升级逻辑。")
+            self._dismiss_popups_safely(2)
+            self._deselect_building()
+            return True
+
+        items = self._ocr_items(modal_frame, roi_1280=(160, 120, 960, 500), min_conf=0.35)
+        self._check_safety_guards(modal_frame, items)
+        status = self._parse_builder_status_from_ocr(items)
+
+        # 4) Close modal cleanly (never Android BACK)
+        self._dismiss_popups_safely(2)
+        self._deselect_building()
+
+        if status is False:
+            self._log("INFO", "[建筑升级] 【建筑工人管理】显示所有工人均在建造中，跳过本轮建筑升级。")
+            return False
+        if status is True:
+            self._log("INFO", "[建筑升级] 【建筑工人管理】确认存在空闲工人，继续执行建筑升级。")
+            return True
+
+        self._log("WARN", "[建筑升级] 【建筑工人管理】文案未能明确判定，保守继续执行原升级逻辑。")
         return True
 
     def task_upgrade_building(self) -> bool:
@@ -3401,6 +3482,19 @@ class RoKTaskBot:
                     fallback_pt = (380, 380) if branch_key == "economy" else (900, 380)
                     self._tap_ref(*fallback_pt, wait_after=1.1, jitter=4)
 
+            # If already inside the tech tree window ("经济科技"/"军事科技"), switch via left blue ribbon tabs!
+            tab_frame = self._capture()
+            tab_items = self._ocr_items(tab_frame, roi_1280=(380, 40, 520, 80), min_conf=0.35)
+            is_eco_open = self._find_regex_in_items(tab_items, r"经济科技|\bEconomic\b") is not None
+            is_mil_open = self._find_regex_in_items(tab_items, r"军事科技|\bMilitary\b") is not None
+            if (is_eco_open or is_mil_open) and (
+                (branch_key == "economy" and not is_eco_open)
+                or (branch_key == "military" and not is_mil_open)
+            ):
+                tab_pos = POS_TECH_TAB_ECONOMY if branch_key == "economy" else POS_TECH_TAB_MILITARY
+                self._tap_ref(*tab_pos, wait_after=0.9, jitter=4)
+                self._log("INFO", f"[自动科技] 已点击左侧蓝色飘带切换至【{branch_name}】{tab_pos}。")
+
             tree_frame = self._capture()
             tree_items = self._ocr_items(tree_frame)
             self._check_safety_guards(tree_frame, tree_items)
@@ -3408,7 +3502,7 @@ class RoKTaskBot:
             # Stop immediately if research is already running inside the tree
             tree_busy = self._find_regex_in_items(
                 self._filter_items_in_roi(tree_frame, tree_items, roi_1280=(80, 90, 1120, 580)),
-                r"研究中|正在研究|加速|Speed\s*Up|Researching",
+                r"研究中|正在研究|剩余时间|加速|Speed\s*Up|Researching",
             )
             if tree_busy is not None:
                 self._log("INFO", f"[自动科技 · {branch_name}] 检测到【{tree_busy.text}】（已有科技研究中），跳过本轮。")
@@ -3511,7 +3605,7 @@ class RoKTaskBot:
         "barracks": (r"^(?:兵营|兵營|Barracks)$", "兵营"),
         "archery": (r"^(?:靶场|靶場|Archery\s*Range)$", "靶场"),
         "stable": (r"^(?:马厩|馬廄|马|馬|Stable)$", "马厩"),
-        "siege": (r"^(?:攻城武器厂|攻城武器廠|攻城武器|Siege\s*Workshop)$", "攻城武器厂"),
+        "siege": (r"^(?:攻城武器厂|攻城武器廠|攻城武器|武器厂|武器廠|Siege\s*Workshop)$", "攻城武器厂"),
     }
     # 1280x720 reference rectangles (x, y, w, h) that cover/darken buttons: top HUD, quest panel,
     # "简化模式" + translucent chat strip, hammer/map buttons, bottom nav bar, right march queue bar.
@@ -3643,6 +3737,49 @@ class RoKTaskBot:
         hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
         return float(cv2.inRange(hsv, (12, 110, 110), (30, 255, 255)).mean()) / 255.0 > 0.1
 
+    def _has_gold_speedup_right_of_info(
+        self, frame: np.ndarray, info_hex: tuple[int, int, int, int]
+    ) -> bool:
+        """True if a gold '>>' Speed-Up hexagon sits ~153px right of the Info 'i' hex (building upgrading)."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        cx, cy, _bw, _bh = info_hex
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        # Measured on 1280x720 screenshot: Info (310, 451) -> Gold '>>' (463, 449), dx=+153
+        mx = cx + int(round(153 * sx))
+        rx = int(round(55 * sx))
+        ry = int(round(50 * sy))
+        x0, x1 = max(0, mx - rx), min(w, mx + rx)
+        y0, y1 = max(0, cy - ry), min(h, cy + ry)
+        if x1 - x0 < 16 or y1 - y0 < 16:
+            return False
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        gold_ratio = float(cv2.inRange(hsv, (15, 110, 180), (35, 255, 255)).mean()) / 255.0
+        return gold_ratio > 0.06
+
+    def _has_blue_ribbon(
+        self, frame: np.ndarray, roi_1280: tuple[int, int, int, int] = (80, 70, 1120, 320)
+    ) -> bool:
+        """True if a dark-blue selected-building name ribbon is visible (even if text is HUD-occluded)."""
+        import cv2
+
+        h, w = frame.shape[:2]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        rx, ry, rw, rh = roi_1280
+        x0, y0 = max(0, int(rx * sx)), max(0, int(ry * sy))
+        x1, y1 = min(w, int((rx + rw) * sx)), min(h, int((ry + rh) * sy))
+        if x1 <= x0 or y1 <= y0:
+            return False
+        hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, (95, 140, 80), (118, 255, 255))
+        cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cs:
+            _x, _y, cw, ch = cv2.boundingRect(c)
+            if cw >= 120 * sx and 30 * sy <= ch <= 80 * sy and cv2.contourArea(c) >= 1800 * sx * sy:
+                return True
+        return False
+
     def _blocked_overlap(self, frame: np.ndarray, hexbox: tuple[int, int, int, int]) -> float:
         """Fraction (0..1) of a hexagon bbox covered by HUD/chat/nav blocked zones (rule to avoid mis-taps)."""
         h, w = frame.shape[:2]
@@ -3678,17 +3815,59 @@ class RoKTaskBot:
                     return key, it
         return None, None
 
-    def _locate_train_button(self, frame: np.ndarray, title: MatchResult) -> dict:
-        """Rightmost pale-blue ring hexagon below the building ribbon = troop-training entry."""
+    def _locate_train_button(self, frame: np.ndarray, title: Optional[MatchResult] = None) -> dict:
+        """Locate the troop-training hexagon below the selected building ribbon.
+
+        Handles:
+        - Idle / Training (3-button ring): 2 pale-blue hexes (Info 'i' + Train, ~265px apart @1280).
+        - Upgrading (2-button ring): 1 pale-blue Info 'i' + gold '>>' Speed-Up ~153px to its right.
+        """
         h, w = frame.shape[:2]
-        tx, ty = title.center
-        cands = [b for b in self._find_pale_blue_hexes(frame) if b[1] > ty + 55 * h / REF_H and abs(b[0] - tx) < 520 * w / REF_W]
+        sx, sy = w / float(REF_W), h / float(REF_H)
+        all_hexes = self._find_pale_blue_hexes(frame)
+        if title is not None and title.center is not None:
+            tx, ty = title.center
+            cands = [b for b in all_hexes if b[1] > ty + 55 * sy and abs(b[0] - tx) < 520 * sx]
+        else:
+            cands = all_hexes
         if not cands:
-            return {"hex": None, "busy": False, "blocked": 0.0}
+            return {"hex": None, "busy": False, "upgrading": False, "blocked": 0.0}
+
+        # Group by the row containing the rightmost candidate
         right = max(cands, key=lambda b: b[0])
-        row = [b for b in cands if abs(b[1] - right[1]) < 35 * h / REF_H]
-        right = max(row, key=lambda b: b[0])
-        return {"hex": right, "busy": self._has_gold_speedup_beside(frame, right), "blocked": self._blocked_overlap(frame, right)}
+        row = sorted(
+            [b for b in cands if abs(b[1] - right[1]) < 40 * sy],
+            key=lambda b: b[0],
+        )
+
+        # Case A: Only 1 pale-blue hex detected
+        if len(row) == 1:
+            only_hex = row[0]
+            # A1: Upgrading — pale-blue Info 'i' with gold '>>' Speed-Up ~153px to the right
+            if self._has_gold_speedup_right_of_info(frame, only_hex):
+                return {"hex": None, "busy": True, "upgrading": True, "blocked": 0.0}
+            # A2: Training (busy) with left Info 'i' occluded by chat strip — gold '>>' sits to the left
+            if self._has_gold_speedup_beside(frame, only_hex):
+                return {
+                    "hex": only_hex,
+                    "busy": True,
+                    "upgrading": False,
+                    "blocked": self._blocked_overlap(frame, only_hex),
+                }
+            # Never treat a lone Info 'i' hex as the Train button
+            return {"hex": None, "busy": False, "upgrading": False, "blocked": 0.0}
+
+        # Case B: Normal 3-button ring — require horizontal separation >= 180px (real ~265px)
+        left_hex, right_hex = row[0], row[-1]
+        if (right_hex[0] - left_hex[0]) < 180 * sx:
+            return {"hex": None, "busy": False, "upgrading": False, "blocked": 0.0}
+
+        return {
+            "hex": right_hex,
+            "busy": self._has_gold_speedup_beside(frame, right_hex),
+            "upgrading": False,
+            "blocked": self._blocked_overlap(frame, right_hex),
+        }
 
     def _nudge_camera_for_hex(self, frame: np.ndarray, hexbox: tuple[int, int, int, int]) -> tuple[int, int]:
         """Drag the city view so a hex hidden behind HUD/chat lands in a clear area; returns (dx, dy) shift."""
@@ -3740,10 +3919,19 @@ class RoKTaskBot:
         self._log("SUCCESS", f"[自动造兵 · {name}] 已点击【训练】，开始造兵！")
         return True
 
-    def _train_selected_camp(self, key: str, frame: np.ndarray, title: MatchResult, tap_pos: tuple[int, int]) -> str:
+    def _train_selected_camp(
+        self,
+        key: str,
+        frame: np.ndarray,
+        title: Optional[MatchResult],
+        tap_pos: tuple[int, int],
+    ) -> str:
         """Selected camp with ring open -> click the rightmost blue hex. Returns started|busy|fail."""
         name = self._CAMP_PATTERNS[key][1]
         loc = self._locate_train_button(frame, title)
+        if loc.get("upgrading"):
+            self._log("INFO", f"[自动造兵 · {name}] 检测到「升级中」状态（仅信息 i + 金色加速 >>），跳过。")
+            return "busy"
         hexb = loc["hex"]
         if hexb is None:
             self._log("WARN", f"[自动造兵 · {name}] 未识别到右侧蓝色造兵六边形按钮。")
@@ -3830,7 +4018,23 @@ class RoKTaskBot:
             self._check_safety_guards(frame, items)
             key, title = self._identify_camp(frame, items)
             if key is None or title is None:
-                return None
+                # Calibrated fallback: top-right HUD icons cover the blue ribbon text of Siege/Stable.
+                # Only trust expect when tapping a calibrated coordinate, a blue ribbon is visible,
+                # and the ring hexagons opened (either 2 pale-blue or 1 pale-blue + gold '>>').
+                if expect is not None and self._has_blue_ribbon(frame):
+                    loc_probe = self._locate_train_button(frame, None)
+                    if loc_probe["hex"] is not None or loc_probe.get("upgrading"):
+                        self._log(
+                            "INFO",
+                            f"[自动造兵 · {self._CAMP_PATTERNS[expect][1]}] 名称丝带被顶部图标遮挡，"
+                            f"但已检测到选中丝带与操作六边形，按档案坐标继续处理。",
+                        )
+                        key = expect
+                        title = None
+                    else:
+                        return None
+                else:
+                    return None
             self._camp_pos[key] = pos
             self._camp_miss_count[key] = 0
             self._persist_camp_pos_to_profile(key, pos)

@@ -3,6 +3,21 @@
 All notable changes to **AutoPilot Studio** are documented in this file.
 Versioning uses `0.x.y` while under active real-device tuning, and every update bumps the version number.
 
+## [0.7.0] - 2026-12-23
+### Fixed
+- **断线弹窗被背景变暗 `[X]` 抢占**（`disconnect_modal_dimmed_x_fix`）：
+  - 新增 `_is_patch_dimmed()` 在 `detect_gui_state()` 中过滤被遮罩压暗的背景 `[X]`（`mean V < 110`）。
+  - `_check_safety_guards()` 改为返回 `bool`；`_dismiss_popups_safely()` 在 `UNKNOWN` 状态下优先检测前景断线/验证弹窗，不再无限点击变暗的 `(1096, 84)`。
+- **野外/主城界面误判与科技树左侧飘带切换**（`world_map_detect_and_tech_tabs_fix`）：
+  - `detect_gui_state()` 强化高置信度左下角图标优先，并新增顶栏坐标/时代名 OCR 兜底；`_ensure_world_map()` 同步加入顶栏兜底；`task_gather_nearby()` 强制校验已进入野外大地图。
+  - 新增 `POS_TECH_TAB_ECONOMY = (68, 182)` 与 `POS_TECH_TAB_MILITARY = (79, 305)`，在科技树内直接点击左侧蓝色飘带切换分支，并在研究中判定里补充 `剩余时间`。
+- **军事建筑升级中误判与右上角丝带被遮挡**（`camp_ribbon_occluded_and_upgrading_hex_fix`）：
+  - 新增 `_has_gold_speedup_right_of_info()`（检测 `[i]` 右侧 `~153px` 金色 `[>>]`）与 `_has_blue_ribbon()`；加固 `_locate_train_button()` 绝不把单独的 `[i]` 当作造兵按钮。
+  - 放宽攻城武器厂正则匹配并在校准档案坐标（`expect is not None`）且检测到蓝丝带与操作六边形时启用兜底。
+- **工人小屋未点右侧锤子六边形 & 误判全忙**（`builder_hut_hammer_hex_fix`）：
+  - `_check_builder_hut_has_idle()` 改为严格点击最右侧浅蓝色「锤子+齿轮」六边形（`hexes[-1]`），并通过 `_is_builder_management_modal_open()` 确认已打开【建筑工人管理】弹窗后再 OCR。
+  - `_parse_builder_status_from_ocr()` 优先识别空闲文案与「建造」按钮，并过滤 `额外建筑工人剩余时间` 避免误判全忙。
+
 ## [0.6.0] - 2026-12-22
 ### Added
 - **首次建档「手动标定建筑中心向导」**（`manual_building_calibration_wizard`）：
