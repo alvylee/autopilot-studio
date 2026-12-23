@@ -2392,3 +2392,49 @@ def test_research_aborts_when_watchtower_selected_twice() -> None:
     bot._recenter_home_city.assert_called_once()
     assert bot._deselect_building.call_count == 2
     bot._open_academy_research_panel.assert_not_called()
+
+
+def test_capture_aborts_after_max_consecutive_adb_failures() -> None:
+    from autopilot.rok.bot import _BotAborted
+
+    driver = MagicMock()
+    driver.screenshot = MagicMock(side_effect=RuntimeError("ADB 命令失败 (exec-out screencap -p): device offline"))
+    bot = RoKTaskBot(driver, RoKConfig(max_consecutive_adb_failures=3))
+
+    for _ in range(2):
+        try:
+            bot._capture()
+            raise AssertionError("Expected RuntimeError before reaching retry limit")
+        except RuntimeError:
+            pass
+
+    try:
+        bot._capture()
+        raise AssertionError("Expected _BotAborted on 3rd consecutive ADB failure")
+    except _BotAborted:
+        pass
+
+    assert bot._consecutive_adb_failures == 3
+    assert driver.screenshot.call_count == 3
+
+
+def test_capture_resets_adb_failure_counter_on_success() -> None:
+    driver = MagicMock()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    driver.screenshot = MagicMock(
+        side_effect=[
+            RuntimeError("ADB 命令失败: device not found"),
+            frame,
+        ]
+    )
+    bot = RoKTaskBot(driver, RoKConfig(max_consecutive_adb_failures=3))
+
+    try:
+        bot._capture()
+    except RuntimeError:
+        pass
+    assert bot._consecutive_adb_failures == 1
+
+    out = bot._capture()
+    assert out is frame
+    assert bot._consecutive_adb_failures == 0

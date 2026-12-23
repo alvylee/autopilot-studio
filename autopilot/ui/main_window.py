@@ -106,6 +106,8 @@ class MainWindow(QMainWindow):
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(1000)
         self._refresh_timer.timeout.connect(self._on_auto_refresh_tick)
+        self._consecutive_refresh_failures = 0
+        self._max_refresh_failures = 3
 
         self._build_toolbar()
         self._build_central_ui()
@@ -1085,6 +1087,7 @@ class MainWindow(QMainWindow):
     def _disconnect_device(self) -> None:
         self._refresh_timer.stop()
         self._auto_refresh_cb.setChecked(False)
+        self._consecutive_refresh_failures = 0
         if self._driver is not None:
             try:
                 self._driver.disconnect()
@@ -1100,11 +1103,23 @@ class MainWindow(QMainWindow):
             return
         try:
             frame = self._driver.screenshot()
+            self._consecutive_refresh_failures = 0
             h, w = frame.shape[:2]
             self._res_lbl.setText(f"分辨率: {w}x{h}")
             self._canvas.set_frame(frame)
         except Exception as exc:
-            self._append_log("ERROR", f"截屏失败: {exc}")
+            self._consecutive_refresh_failures += 1
+            max_f = self._max_refresh_failures
+            self._append_log(
+                "ERROR",
+                f"截屏失败 ({self._consecutive_refresh_failures}/{max_f}): {exc}",
+            )
+            if self._consecutive_refresh_failures >= max_f:
+                self._append_log(
+                    "WARN",
+                    f"连续 {self._consecutive_refresh_failures} 次 ADB 截屏失败（模拟器可能已关闭），已自动停止刷新并断开连接以节约系统资源。",
+                )
+                self._disconnect_device()
 
     def _on_auto_refresh_toggled(self, checked: bool) -> None:
         if checked:

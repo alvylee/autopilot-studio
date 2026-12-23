@@ -151,6 +151,8 @@ class RoKConfig:
     enable_end_of_cycle_recheck: bool = True
     end_of_cycle_recheck_max_passes: int = 1
 
+    max_consecutive_adb_failures: int = 5
+
     loop_forever: bool = True
     break_minutes: float = 2.0
 
@@ -250,6 +252,7 @@ class RoKTaskBot:
         self._cam_dx: float = 0.0
         self._cam_dy: float = 0.0
         self._canonical_home_frame: Optional[np.ndarray] = None
+        self._consecutive_adb_failures: int = 0
 
     # --- Lifecycle controls ---
 
@@ -305,9 +308,46 @@ class RoKTaskBot:
 
     # --- Resolution-scaled primitives ---
 
+    @staticmethod
+    def _is_adb_connection_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return True
+        if exc.__class__.__name__ == "TimeoutExpired":
+            return True
+        return any(
+            kw in msg
+            for kw in (
+                "adb",
+                "device offline",
+                "device not found",
+                "unable to connect",
+                "connection refused",
+                "设备未就绪",
+                "截图返回空",
+                "closed",
+            )
+        )
+
     def _capture(self) -> np.ndarray:
         self._check_control()
-        return self.driver.screenshot()
+        try:
+            frame = self.driver.screenshot()
+            self._consecutive_adb_failures = 0
+            return frame
+        except _BotAborted:
+            raise
+        except Exception as exc:
+            if self._is_adb_connection_error(exc):
+                self._consecutive_adb_failures += 1
+                limit = int(getattr(self.config, "max_consecutive_adb_failures", 5) or 0)
+                if limit > 0 and self._consecutive_adb_failures >= limit:
+                    self._log(
+                        "ERROR",
+                        f"连续 {self._consecutive_adb_failures} 次 ADB 连接/截屏失败（模拟器可能已关闭），已自动停止挂机任务以节约系统资源。",
+                    )
+                    raise _BotAborted(f"ADB consecutive failures ({self._consecutive_adb_failures})") from exc
+            raise
 
     @staticmethod
     def _scale_pt(frame: np.ndarray, x: int, y: int) -> tuple[int, int]:
@@ -5094,6 +5134,7 @@ class RoKTaskBot:
         self._city_resource_pos.clear()
         self._city_collect_scanned_once = False
         self._last_city_collect_ts = 0.0
+        self._consecutive_adb_failures = 0
         self._ring_anchor = None
         self._current_city_view = "center"
         self._current_cam_offset = (0.0, 0.0)
@@ -5309,6 +5350,10 @@ class RoKTaskBot:
         except _BotAborted:
             raise
         except Exception as exc:
+            if self._is_adb_connection_error(exc):
+                limit = int(getattr(self.config, "max_consecutive_adb_failures", 5) or 0)
+                if limit > 0 and self._consecutive_adb_failures >= limit:
+                    raise _BotAborted(f"ADB consecutive failures ({self._consecutive_adb_failures})") from exc
             self._log("WARN", f"[{label}] 执行受阻或出错（{exc}），已跳过并继续执行下一个任务...")
             self._recover_between_tasks(label)
             return False, None
