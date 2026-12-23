@@ -2455,12 +2455,29 @@ def test_set_gather_search_level_auto_max_caps_taps_by_ocr_level() -> None:
         if kind == "inc"
         else None
     )
-    # Current level Lv.5 -> max_taps = 7 - 5 = 2 (stops at Lv.6 when level stops rising or cap hit)
-    bot._read_search_panel_level = MagicMock(side_effect=[5, 6, 7])
+    # Current level Lv.5 -> max_taps = 8 - 5 = 3 (stops at Lv.8)
+    bot._read_search_panel_level = MagicMock(side_effect=[5, 6, 7, 8])
 
     res = bot._set_gather_search_level(0, POS_TAB_FOOD)
-    assert res == 7
-    assert driver.tap.call_count == 2
+    assert res == 8
+    assert driver.tap.call_count == 3
+
+
+def test_read_search_panel_level_parses_colon_and_skips_plus_at_8() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot._ocr_items = MagicMock(
+        return_value=[MatchResult(found=True, text="等级: 8", rect=Rect(720, 400, 60, 20), confidence=0.92)]
+    )
+    bot._match_search_pm_button = MagicMock(
+        return_value=MatchResult(found=True, rect=Rect(760, 430, 32, 32), confidence=0.95)
+    )
+
+    assert bot._read_search_panel_level(frame, POS_TAB_FOOD) == 8
+    assert bot._set_gather_search_level(0, POS_TAB_FOOD) == 8
+    assert driver.tap.call_count == 0
 
 
 def test_set_gather_search_level_skips_blind_pm_spam_when_ocr_none() -> None:

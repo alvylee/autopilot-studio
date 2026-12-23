@@ -1186,13 +1186,13 @@ class RoKTaskBot:
     ) -> Optional[int]:
         """Read the currently selected resource node level (1..9) on the World Map Search panel."""
         col_x = max(80, min(REF_W - 440, tab_pos[0] - 210))
-        for roi in ((col_x, 240, 420, 340), (110, 240, 1060, 340)):
-            items = self._ocr_items(frame, roi_1280=roi, min_conf=0.35)
+        for roi in ((col_x, 300, 420, 170), (col_x, 240, 420, 340), (110, 240, 1060, 340)):
+            items = self._ocr_items(frame, roi_1280=roi, min_conf=0.25)
             for it in items:
                 norm = self._normalize_ocr_text(it.text)
-                m = re.search(r"(?:Lv\.?\s*|Level\s*|等级\s*)(\d+)", norm, flags=re.IGNORECASE)
+                m = re.search(r"(?:Lv\.?|Level|等级|等級)[:：.\s-]*(\d+)", norm, flags=re.IGNORECASE)
                 if not m:
-                    m = re.search(r"(?<!\d)(\d+)\s*级", norm)
+                    m = re.search(r"(?<!\d)(\d+)\s*[级級]", norm)
                 if m:
                     lv = int(m.group(1))
                     if 1 <= lv <= 9:
@@ -1263,11 +1263,11 @@ class RoKTaskBot:
                 return None
 
             start_lv = cur_lv
-            if cur_lv is not None and cur_lv >= 7:
-                self._log("INFO", f"[野外采集] 搜索面板已处于最高矿级（Lv.{cur_lv}）。")
+            if cur_lv is not None and cur_lv >= 8:
+                self._log("INFO", f"[野外采集] 搜索面板已处于最高矿级（Lv.{cur_lv}），不再点击 + 号。")
                 return cur_lv
-            # OCR-bounded tap cap: avoid hammering '+' when level is already high or OCR returns None.
-            max_taps = max(1, 7 - cur_lv) if cur_lv is not None else 1
+            # OCR-bounded tap cap: avoid hammering '+' when level is already 8 or OCR returns None.
+            max_taps = max(1, 8 - cur_lv) if cur_lv is not None else 1
             taps = 0
             consecutive_none = 0
             used_tpl_inc = False
@@ -1302,6 +1302,9 @@ class RoKTaskBot:
                         cur_lv = new_lv
                         break
                     cur_lv = new_lv
+                    if cur_lv >= 8:
+                        self._log("INFO", f"[野外采集] 已达到最高矿级（Lv.{cur_lv}），停止点击 + 号。")
+                        break
 
             if taps > 0:
                 lv_desc = (
