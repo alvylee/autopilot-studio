@@ -321,7 +321,7 @@ class SimpleModePanel(QWidget):
         # 3b. Tech Research (Plan A: Academy visible tree + priority + prereq GO)
         t_box, t_lay = self._make_task_row_box()
         self._cb_tech = QCheckBox("自动升级科技（学院研究 · 方案A）")
-        self._cb_tech.setChecked(False)
+        self._cb_tech.setChecked(True)
         self._cb_tech.setStyleSheet("font-weight: 700; color: #0F172A;")
         t_lay.addWidget(self._cb_tech)
 

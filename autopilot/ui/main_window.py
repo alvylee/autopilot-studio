@@ -1084,6 +1084,7 @@ class MainWindow(QMainWindow):
                         "检测到已连接真实模拟器，已自动切换为 MuMu 专用方案【slg_mumu_starter.scene.json】（已关闭按返回键兜底）。",
                     )
 
+            self._auto_refresh_cb.setChecked(True)
             self._refresh_screen_once()
         except Exception as exc:
             self._append_log("ERROR", f"连接设备失败: {exc}")
