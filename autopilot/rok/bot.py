@@ -3066,6 +3066,33 @@ class RoKTaskBot:
         self._log("WARN", "[建筑升级] 【建筑工人管理】文案未能明确判定，保守继续执行原升级逻辑。")
         return True
 
+    _UPGRADE_EXCLUDED_RE = re.compile(r"(?:城堡|箭塔|警戒塔|Castle|Watchtower)", re.I)
+
+    def _is_excluded_upgrade_building(self, name: Optional[str]) -> bool:
+        """True if building name is excluded from auto-upgrade (Castle / Watchtower)."""
+        if not name:
+            return False
+        norm = self._normalize_ocr_text(name)
+        if not norm or re.search(r"时代|Age", norm, re.I):
+            return False
+        return bool(self._UPGRADE_EXCLUDED_RE.search(norm))
+
+    def _read_upgrade_modal_building_name(
+        self, frame: np.ndarray, items: list[MatchResult]
+    ) -> Optional[str]:
+        """Read building name from the Upgrade modal header (excluding HUD age label)."""
+        header_items = self._filter_items_in_roi(frame, items, roi_1280=(300, 60, 680, 130))
+        for it in header_items:
+            txt = self._normalize_ocr_text(it.text)
+            if not txt or re.search(r"时代|Age", txt, re.I):
+                continue
+            for std_name in self._KNOWN_BUILDINGS:
+                if std_name in txt:
+                    return std_name
+            if self._UPGRADE_EXCLUDED_RE.search(txt):
+                return txt
+        return None
+
     def task_upgrade_building(self) -> bool:
         """Multi-building prerequisite-aware upgrade (City Hall + other buildings) using green-hex detection."""
         self._set_task("自动建筑升级")
@@ -3126,6 +3153,14 @@ class RoKTaskBot:
 
                 # If we just landed on a building action bar (modal NOT open yet), tap the green hexagon Upgrade button
                 if not self._is_upgrade_modal_open(frame2, items2):
+                    ring_bname = self._read_selected_building_name(frame2, items2)
+                    if self._is_excluded_upgrade_building(ring_bname):
+                        self._log(
+                            "INFO",
+                            f"[建筑升级 {initial_label}] 识别到建筑【{ring_bname}】（已排除城堡/箭塔），跳过升级。",
+                        )
+                        self._deselect_building()
+                        return "skip_building"
                     if self._open_selected_building_upgrade_modal(frame2, items2):
                         just_jumped_go = False
                         pan_waits = 0
@@ -3177,6 +3212,14 @@ class RoKTaskBot:
                 pan_waits = 0
 
                 # --- Inside Upgrade Modal ---
+                modal_bname = self._read_upgrade_modal_building_name(frame2, items2)
+                if self._is_excluded_upgrade_building(modal_bname):
+                    self._log(
+                        "INFO",
+                        f"[建筑升级 {initial_label}] 升级面板识别到【{modal_bname}】（已排除城堡/箭塔），关闭弹窗并跳过升级。",
+                    )
+                    self._dismiss_popups_safely(2)
+                    return "skip_building"
                 # Priority B: Missing prerequisite ("前往 / GO") -> jump to prerequisite building!
                 go_hit = self._find_prereq_go_button(frame2, items2)
                 if go_hit is not None and go_hit.center is not None:
@@ -5098,7 +5141,7 @@ class RoKTaskBot:
         re.I,
     )
     _KNOWN_BUILDINGS = (
-        "市政厅", "学院", "兵营", "靶场", "马厩", "攻城武器厂", "警戒塔",
+        "市政厅", "城堡", "箭塔", "学院", "兵营", "靶场", "马厩", "攻城武器厂", "警戒塔",
         "城墙", "医院", "商栈", "联盟中心", "仓库", "酒馆", "斥候营地",
         "农场", "伐木场", "采石场", "金矿", "铁匠铺", "驿站", "纪念碑",
         "工人小屋", "建筑工人小屋",

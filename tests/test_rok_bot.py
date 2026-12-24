@@ -2641,3 +2641,38 @@ def test_upgrade_tech_skips_when_gold_speedup_hex_visible() -> None:
     assert bot.task_upgrade_tech() is False
     bot._deselect_building.assert_called_once()
     bot._open_academy_research_panel.assert_not_called()
+
+
+def test_upgrade_building_skips_castle_and_watchtower_by_name() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig(check_builder_hut_before_upgrade=False, upgrade_auto_scan=False))
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._capture = MagicMock(return_value=frame)
+    bot._sleep = MagicMock()
+    bot._get_effective_upgrade_positions = MagicMock(return_value=[(640, 360)])
+    bot._tap_calibrated_building = MagicMock(return_value=(640, 360))
+    bot._check_safety_guards = MagicMock()
+    bot._deselect_building = MagicMock()
+    bot._dismiss_popups_safely = MagicMock()
+
+    # Action-bar check skips 城堡 and 箭塔/警戒塔 without opening modal
+    for bname in ("城堡", "箭塔", "警戒塔"):
+        bot._is_upgrade_modal_open = MagicMock(return_value=False)
+        bot._read_selected_building_name = MagicMock(return_value=bname)
+        bot._ocr_items = MagicMock(return_value=[])
+        bot._open_selected_building_upgrade_modal = MagicMock(return_value=True)
+        assert bot.task_upgrade_building() is False
+        bot._open_selected_building_upgrade_modal.assert_not_called()
+
+    # Modal header check skips 城堡 and 箭塔 even if action-bar check wasn't hit
+    bot._is_upgrade_modal_open = MagicMock(return_value=True)
+    bot._ocr_items = MagicMock(
+        return_value=[MatchResult(found=True, text="城堡", rect=Rect(580, 90, 80, 30), confidence=0.95)]
+    )
+    bot._find_prereq_go_button = MagicMock(return_value=None)
+    assert bot.task_upgrade_building() is False
+    bot._find_prereq_go_button.assert_not_called()
+
+    # Must NOT confuse HUD age text "城堡时代" or "市政厅" with excluded buildings
+    assert bot._is_excluded_upgrade_building("城堡时代") is False
+    assert bot._is_excluded_upgrade_building("市政厅") is False
