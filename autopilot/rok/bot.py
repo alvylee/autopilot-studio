@@ -52,6 +52,7 @@ POS_ALLIANCE_HELP_ALL = (650, 650)
 # Modal X close fallback (center of reference WINDOW_IMG_PATH (1065, 56, 1128, 112))
 POS_MODAL_CLOSE_X = (1096, 84)
 POS_RATING_LATER_BTN = (639, 575)
+POS_COMMANDER_UNLOCK_CONFIRM = (210, 588)  # Bottom-left cyan "确定" on New Commander bio screen
 POS_CHAT_COLLAPSE_BTN = (715, 380)      # Right-center '<' pull-tab on left-half Alliance/World chat drawer
 POS_RECONNECT_CONFIRM = (637, 482)      # Real 1280x720 center of cyan "确定" button in disconnect modal
 ROI_RECONNECT_BTN = (420, 400, 440, 150)
@@ -748,6 +749,51 @@ class RoKTaskBot:
             )
             return True
 
+        # 6. Full-screen Commander unlock/bio screen ("其他文明" / "历史" + bottom-left cyan "确定")
+        if self._dismiss_commander_unlock_popup(frame, ocr_list):
+            return True
+
+        return False
+
+    def _dismiss_commander_unlock_popup(
+        self, frame: np.ndarray, items: Optional[list[MatchResult]] = None
+    ) -> bool:
+        """Detect & close full-screen New Commander bio screen via its bottom-left cyan '确定' button."""
+        if frame is None or frame.ndim != 3:
+            return False
+        h, w = frame.shape[:2]
+        left_items = self._filter_items_in_roi(frame, items or [], roi_1280=(20, 60, 600, 620))
+        if not left_items:
+            left_items = self._ocr_items(frame, roi_1280=(20, 60, 600, 620), min_conf=0.35)
+        bio_cue = self._find_regex_in_items(
+            left_items, r"其他文明|浴火战矛|历史|History|Other\s+Civilization"
+        )
+        if bio_cue is None:
+            return False
+        btn_items = self._filter_items_in_roi(frame, left_items, roi_1280=(40, 480, 420, 200))
+        confirm_btn = self._find_regex_in_items(btn_items, r"^(?:确定|確定|确认|確認|OK|Confirm)$")
+        if confirm_btn is not None and confirm_btn.center is not None:
+            cx, cy = confirm_btn.center
+            self._emit_frame(frame, [confirm_btn])
+            self.driver.tap(cx, cy, jitter=3)
+            self._log("INFO", f"[弹窗处理] 检测到统帅解锁/介绍页面，已点击左下角【确定】({cx}, {cy})。")
+            self._sleep(0.9)
+            return True
+        cyan_btn = self._find_cyan_action_button(
+            frame, roi_1280=(60, 510, 320, 140), label="统帅页面确定按钮"
+        )
+        if cyan_btn is not None and cyan_btn.center is not None:
+            cx, cy = cyan_btn.center
+            self._emit_frame(frame, [cyan_btn])
+            self.driver.tap(cx, cy, jitter=3)
+            self._log("INFO", f"[弹窗处理] 检测到统帅解锁/介绍页面，已点击左下角青色【确定】按钮 ({cx}, {cy})。")
+            self._sleep(0.9)
+            return True
+        # Require explicit bottom-left button text when color probe didn't match so we never blind-tap city
+        if self._find_regex_in_items(btn_items, r"确定|確定|OK|Confirm") is not None:
+            tx, ty = self._tap_ref(*POS_COMMANDER_UNLOCK_CONFIRM, wait_after=0.9, jitter=3)
+            self._log("INFO", f"[弹窗处理] 检测到统帅解锁/介绍页面，已点击兜底【确定】坐标 ({tx}, {ty})。")
+            return True
         return False
 
     def _is_chat_drawer_open(
@@ -831,6 +877,8 @@ class RoKTaskBot:
 
             # Always check foreground safety/reconnect dialogs BEFORE tapping any 'X'
             if state == "UNKNOWN":
+                if self._dismiss_commander_unlock_popup(frame):
+                    continue
                 items = self._ocr_items(frame, roi_1280=ROI_MODAL_CENTER)
                 if self._check_safety_guards(frame, items):
                     continue

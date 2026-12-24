@@ -2676,3 +2676,23 @@ def test_upgrade_building_skips_castle_and_watchtower_by_name() -> None:
     # Must NOT confuse HUD age text "城堡时代" or "市政厅" with excluded buildings
     assert bot._is_excluded_upgrade_building("城堡时代") is False
     assert bot._is_excluded_upgrade_building("市政厅") is False
+
+
+def test_commander_unlock_popup_dismisses_via_bottom_left_confirm() -> None:
+    driver = MagicMock()
+    bot = RoKTaskBot(driver, RoKConfig())
+    bot._sleep = MagicMock()
+    bot._emit_frame = MagicMock()
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    bot._ocr_items = MagicMock(
+        return_value=[
+            MatchResult(found=True, text="其他文明 / 浴火战矛", rect=Rect(180, 90, 200, 30), confidence=0.95),
+            MatchResult(found=True, text="历史", rect=Rect(100, 240, 50, 24), confidence=0.93),
+            MatchResult(found=True, text="确定", rect=Rect(160, 568, 90, 40), confidence=0.97),
+        ]
+    )
+
+    assert bot._dismiss_commander_unlock_popup(frame) is True
+    assert driver.tap.call_count == 1
+    tx, ty = driver.tap.call_args.args[:2]
+    assert 150 <= tx <= 260 and 560 <= ty <= 620
