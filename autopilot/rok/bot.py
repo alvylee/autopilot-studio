@@ -155,6 +155,8 @@ class RoKConfig:
     end_of_cycle_recheck_max_passes: int = 1
 
     max_consecutive_adb_failures: int = 5
+    randomize_action_delays: bool = True  # Human-like jitter on action intervals
+    randomize_task_order: bool = True  # Shuffle independent tasks within safe dependency stages each cycle
 
     loop_forever: bool = True
     break_minutes: float = 2.0
@@ -304,7 +306,10 @@ class RoKTaskBot:
     def _sleep(self, seconds: float) -> None:
         if seconds <= 0:
             return
-        deadline = time.monotonic() + seconds
+        wait = float(seconds)
+        if getattr(self.config, "randomize_action_delays", True) and 0.25 <= wait <= 5.0:
+            wait = max(0.05, wait * random.uniform(0.92, 1.38))
+        deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
             self._check_control()
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
@@ -373,8 +378,7 @@ class RoKTaskBot:
         tx, ty = self._scale_pt(frame, x, y)
         res = self.driver.tap(tx, ty, jitter=jitter)
         if wait_after > 0:
-            w_sec = max(0.05, wait_after * random.uniform(0.88, 1.12))
-            self._sleep(w_sec)
+            self._sleep(wait_after)
         return res
 
     # --- Template matching (with automatic 1280x720 -> current resolution scaling) ---
@@ -5756,6 +5760,51 @@ class RoKTaskBot:
 
         return did_work, recheck_parts
 
+    def _build_cycle_task_plan(self) -> list[str]:
+        """Build safe per-cycle task execution order.
+
+        Dependency stages preserved:
+        1) 新手教程 (first if enabled, so tutorial overlay doesn't block other tasks)
+        2) 主城内独立任务 (shuffled each cycle when randomize_task_order=True)
+        3) 联盟求助 (after home-city upgrades/tech start so newly queued tasks get helped)
+        4) 野外地图任务 (shuffled each cycle when randomize_task_order=True, avoids redundant map toggles)
+        """
+        stage_first: list[str] = []
+        if self.config.enable_tutorial:
+            stage_first.append("新手教程")
+
+        stage_city: list[str] = []
+        if self.config.enable_city_collect and self._is_city_collect_due():
+            stage_city.append("城内采集")
+        if self.config.enable_quests:
+            stage_city.append("任务领取")
+        if self.config.enable_tavern_recruit:
+            stage_city.append("招募")
+        if self.config.enable_alliance_help:
+            stage_city.append("联盟帮助")
+        if self.config.enable_upgrade:
+            stage_city.append("建筑升级")
+        if self.config.enable_tech:
+            stage_city.append("科技研究")
+        if self.config.enable_train:
+            stage_city.append("自动造兵")
+
+        stage_post_city: list[str] = []
+        if self.config.enable_alliance_request:
+            stage_post_city.append("联盟求助")
+
+        stage_map: list[str] = []
+        if self.config.enable_gather:
+            stage_map.append("野外采集")
+        if self.config.enable_barbarians:
+            stage_map.append("打野蛮人")
+
+        if getattr(self.config, "randomize_task_order", True):
+            random.shuffle(stage_city)
+            random.shuffle(stage_map)
+
+        return stage_first + stage_city + stage_post_city + stage_map
+
     def run(self, max_cycles: int = 0) -> bool:
         """Run all enabled tasks in sequence; a failing task never blocks subsequent tasks or future cycles."""
         self._stop_event.clear()
@@ -5806,103 +5855,114 @@ class RoKTaskBot:
                 summary_parts: list[str] = []
                 any_action_succeeded = False
 
-                if self.config.enable_tutorial:
-                    ok, _ = self._run_task_safely("新手教程", self.task_tutorial)
-                    if ok:
-                        summary_parts.append("新手教程: 已巡检")
-                        any_action_succeeded = True
-                    else:
-                        summary_parts.append("新手教程: 已跳过(异常)")
-                if self.config.enable_city_collect and self._is_city_collect_due():
-                    ok, c_val = self._run_task_safely("城内采集", self.task_city_collect)
-                    if ok:
-                        c_cnt = int(c_val or 0)
-                        summary_parts.append(f"城内采集: {c_cnt}类")
-                        if c_cnt > 0:
+                plan = self._build_cycle_task_plan()
+                if plan:
+                    self._log("INFO", f"[本轮顺序] {' → '.join(plan)}")
+
+                def _exec_task(task_key: str) -> None:
+                    nonlocal any_action_succeeded
+                    if task_key == "新手教程":
+                        ok, _ = self._run_task_safely("新手教程", self.task_tutorial)
+                        if ok:
+                            summary_parts.append("新手教程: 已巡检")
                             any_action_succeeded = True
-                    else:
-                        summary_parts.append("城内采集: 已跳过(异常)")
-                if self.config.enable_quests:
-                    ok, claimed_val = self._run_task_safely("任务领取", self.task_claim_quests)
-                    if ok:
-                        claimed = int(claimed_val or 0)
-                        summary_parts.append(f"任务领取: {claimed}项")
-                        if claimed > 0:
+                        else:
+                            summary_parts.append("新手教程: 已跳过(异常)")
+                    elif task_key == "城内采集":
+                        ok, c_val = self._run_task_safely("城内采集", self.task_city_collect)
+                        if ok:
+                            c_cnt = int(c_val or 0)
+                            summary_parts.append(f"城内采集: {c_cnt}类")
+                            if c_cnt > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("城内采集: 已跳过(异常)")
+                    elif task_key == "任务领取":
+                        ok, claimed_val = self._run_task_safely("任务领取", self.task_claim_quests)
+                        if ok:
+                            claimed = int(claimed_val or 0)
+                            summary_parts.append(f"任务领取: {claimed}项")
+                            if claimed > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("任务领取: 已跳过(异常)")
+                    elif task_key == "招募":
+                        ok, rec_val = self._run_task_safely("招募", self.task_tavern_recruit)
+                        if ok:
+                            rec_cnt = int(rec_val or 0)
+                            summary_parts.append(f"招募: {rec_cnt}次")
+                            if rec_cnt > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("招募: 已跳过(异常)")
+                    elif task_key == "联盟帮助":
+                        ok, _ = self._run_task_safely("联盟帮助", self.task_alliance_help)
+                        if ok:
+                            summary_parts.append("联盟帮助: 已执行")
                             any_action_succeeded = True
-                    else:
-                        summary_parts.append("任务领取: 已跳过(异常)")
-                if self.config.enable_tavern_recruit:
-                    ok, rec_val = self._run_task_safely("招募", self.task_tavern_recruit)
-                    if ok:
-                        rec_cnt = int(rec_val or 0)
-                        summary_parts.append(f"招募: {rec_cnt}次")
-                        if rec_cnt > 0:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("招募: 已跳过(异常)")
-                if self.config.enable_alliance_help:
-                    ok, _ = self._run_task_safely("联盟帮助", self.task_alliance_help)
-                    if ok:
-                        summary_parts.append("联盟帮助: 已执行")
-                        any_action_succeeded = True
-                    else:
-                        summary_parts.append("联盟帮助: 已跳过(异常)")
-                if self.config.enable_upgrade:
-                    ok, upg_val = self._run_task_safely("建筑升级", self.task_upgrade_building)
-                    if ok:
-                        upgraded = bool(upg_val)
-                        summary_parts.append(
-                            f"建筑升级: 已启动{self.last_upgraded_count}座" if upgraded else "建筑升级: 未启动"
-                        )
-                        if upgraded:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("建筑升级: 已跳过(异常)")
-                if self.config.enable_tech:
-                    ok, tech_val = self._run_task_safely("科技研究", self.task_upgrade_tech)
-                    if ok:
-                        tech_ok = bool(tech_val)
-                        summary_parts.append("科技研究: 已启动" if tech_ok else "科技研究: 未启动")
-                        if tech_ok:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("科技研究: 已跳过(异常)")
-                if self.config.enable_train:
-                    ok, tr_val = self._run_task_safely("自动造兵", self.task_train_troops)
-                    if ok:
-                        tr_cnt = int(tr_val or 0)
-                        summary_parts.append(f"自动造兵: {tr_cnt}处")
-                        if tr_cnt > 0:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("自动造兵: 已跳过(异常)")
-                if self.config.enable_alliance_request:
-                    ok, req_val = self._run_task_safely("联盟求助", self.task_request_alliance_help)
-                    if ok:
-                        req_cnt = int(req_val or 0)
-                        summary_parts.append(f"联盟求助: {req_cnt}次")
-                        if req_cnt > 0:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("联盟求助: 已跳过(异常)")
-                if self.config.enable_gather:
-                    ok, g_val = self._run_task_safely("野外采集", self.task_gather_resource)
-                    if ok:
-                        g_cnt = int(g_val or 0)
-                        summary_parts.append(f"野外采集: 派出{g_cnt}队")
-                        if g_cnt > 0:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("野外采集: 已跳过(异常)")
-                if self.config.enable_barbarians:
-                    ok, b_val = self._run_task_safely("打野蛮人", self.task_attack_barbarians)
-                    if ok:
-                        b_cnt = int(b_val or 0)
-                        summary_parts.append(f"打野蛮人: 派出{b_cnt}队")
-                        if b_cnt > 0:
-                            any_action_succeeded = True
-                    else:
-                        summary_parts.append("打野蛮人: 已跳过(异常)")
+                        else:
+                            summary_parts.append("联盟帮助: 已跳过(异常)")
+                    elif task_key == "建筑升级":
+                        ok, upg_val = self._run_task_safely("建筑升级", self.task_upgrade_building)
+                        if ok:
+                            upgraded = bool(upg_val)
+                            summary_parts.append(
+                                f"建筑升级: 已启动{self.last_upgraded_count}座" if upgraded else "建筑升级: 未启动"
+                            )
+                            if upgraded:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("建筑升级: 已跳过(异常)")
+                    elif task_key == "科技研究":
+                        ok, tech_val = self._run_task_safely("科技研究", self.task_upgrade_tech)
+                        if ok:
+                            tech_ok = bool(tech_val)
+                            summary_parts.append("科技研究: 已启动" if tech_ok else "科技研究: 未启动")
+                            if tech_ok:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("科技研究: 已跳过(异常)")
+                    elif task_key == "自动造兵":
+                        ok, tr_val = self._run_task_safely("自动造兵", self.task_train_troops)
+                        if ok:
+                            tr_cnt = int(tr_val or 0)
+                            summary_parts.append(f"自动造兵: {tr_cnt}处")
+                            if tr_cnt > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("自动造兵: 已跳过(异常)")
+                    elif task_key == "联盟求助":
+                        ok, req_val = self._run_task_safely("联盟求助", self.task_request_alliance_help)
+                        if ok:
+                            req_cnt = int(req_val or 0)
+                            summary_parts.append(f"联盟求助: {req_cnt}次")
+                            if req_cnt > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("联盟求助: 已跳过(异常)")
+                    elif task_key == "野外采集":
+                        ok, g_val = self._run_task_safely("野外采集", self.task_gather_resource)
+                        if ok:
+                            g_cnt = int(g_val or 0)
+                            summary_parts.append(f"野外采集: 派出{g_cnt}队")
+                            if g_cnt > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("野外采集: 已跳过(异常)")
+                    elif task_key == "打野蛮人":
+                        ok, b_val = self._run_task_safely("打野蛮人", self.task_attack_barbarians)
+                        if ok:
+                            b_cnt = int(b_val or 0)
+                            summary_parts.append(f"打野蛮人: 派出{b_cnt}队")
+                            if b_cnt > 0:
+                                any_action_succeeded = True
+                        else:
+                            summary_parts.append("打野蛮人: 已跳过(异常)")
+
+                for idx, task_key in enumerate(plan):
+                    if idx > 0 and getattr(self.config, "randomize_action_delays", True):
+                        self._sleep(random.uniform(0.6, 2.2))
+                    _exec_task(task_key)
 
                 # Pre-end verification pass: confirm no newly freed building/tech/train/gather queues remain
                 if self.config.enable_end_of_cycle_recheck and self.config.end_of_cycle_recheck_max_passes > 0:

@@ -2696,3 +2696,33 @@ def test_commander_unlock_popup_dismisses_via_bottom_left_confirm() -> None:
     assert driver.tap.call_count == 1
     tx, ty = driver.tap.call_args.args[:2]
     assert 150 <= tx <= 260 and 560 <= ty <= 620
+
+
+def test_cycle_task_plan_preserves_dependencies_and_shuffles() -> None:
+    cfg = RoKConfig(
+        enable_tutorial=True,
+        enable_city_collect=True,
+        enable_quests=True,
+        enable_tavern_recruit=True,
+        enable_alliance_help=True,
+        enable_upgrade=True,
+        enable_tech=True,
+        enable_train=True,
+        enable_alliance_request=True,
+        enable_gather=True,
+        enable_barbarians=True,
+        randomize_task_order=True,
+    )
+    bot = RoKTaskBot(MagicMock(), cfg)
+    bot._is_city_collect_due = MagicMock(return_value=True)
+
+    orders = set()
+    for _ in range(12):
+        plan = bot._build_cycle_task_plan()
+        assert plan[0] == "新手教程"
+        req_idx = plan.index("联盟求助")
+        assert req_idx > plan.index("建筑升级")
+        assert req_idx > plan.index("科技研究")
+        assert set(plan[-2:]) == {"野外采集", "打野蛮人"}
+        orders.add(tuple(plan))
+    assert len(orders) >= 2
